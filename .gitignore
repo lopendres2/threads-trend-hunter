@@ -1,0 +1,100 @@
+# ---------------------------------------------------------------------------
+# Secrets / credentials — never commit
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.env.example
+*.env.sample
+*.secret
+*.secrets
+secrets.json
+.secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*token*.json
+*oauth*.json
+
+# ---------------------------------------------------------------------------
+# Python virtual environments
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# ---------------------------------------------------------------------------
+# Python bytecode, build artifacts and tool caches
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ---------------------------------------------------------------------------
+# Local databases (user data) — never commit
+# ---------------------------------------------------------------------------
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+trend_hunter.db*
+
+# ---------------------------------------------------------------------------
+# Backups (may contain personal data)
+# ---------------------------------------------------------------------------
+backups/
+*.bak
+*.backup
+*.dump
+*.sql
+
+# ---------------------------------------------------------------------------
+# Logs and temporary files
+# ---------------------------------------------------------------------------
+logs/
+*.log
+*.log.*
+*.tmp
+*.temp
+*~
+*.swp
+*.swo
+.cache/
+
+# ---------------------------------------------------------------------------
+# Generated / scraped pipeline artifacts (legacy experiments, not app source).
+# They contain third-party post text and usernames, so they stay out of VCS.
+# Force-add explicitly if the owner decides to version them.
+# ---------------------------------------------------------------------------
+/threads_raw*.json
+/threads_ranked.json
+/threads_top5.json
+/threads_context.txt
+/output_posts.txt
+
+# ---------------------------------------------------------------------------
+# OS / editor noise
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

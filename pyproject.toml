@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "threads-trend-hunter"
+version = "1.0.0"
+description = "Local AI content manager for finding Threads trends and publishing handmade posts"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Threads Trend Hunter"}]
+dependencies = [
+    "PySide6>=6.7",
+    "SQLAlchemy>=2.0",
+    "APScheduler>=3.10,<4",
+    "pandas>=2.2",
+    "openai>=1.40",
+    "keyring>=25",
+    "requests>=2.32",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-qt>=4.4"]
+
+[project.scripts]
+threads-trend-hunter = "threads_trend_hunter.app:main"
+
+[tool.setuptools.packages.find]
+include = ["threads_trend_hunter*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
