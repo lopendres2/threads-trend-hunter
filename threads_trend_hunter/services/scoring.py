@@ -6,9 +6,10 @@ later, but a failed API key must never break ranking.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -89,6 +90,7 @@ class ScoreResult:
     trend_score: float
     confidence: str
     reasons: list[str]
+    components: dict[str, Any] = field(default_factory=dict)
 
 
 def normalize_text(text: str) -> str:
@@ -346,6 +348,181 @@ def engagement_velocity(
     return (delta / interval) * recency_decay(age)
 
 
+SCALE_CEIL = 50000.0
+VEL_CEIL = 2000.0
+ER_TARGET = 0.20
+FRESHNESS_TAU_HOURS = 72.0
+ER_MIN_VIEWS = 50
+
+VIRALITY_WEIGHTS: dict[str, float] = {
+    "scale": 0.35,
+    "velocity": 0.30,
+    "freshness": 0.10,
+    "er": 0.25,
+}
+
+
+def _unit(value: float | None) -> float:
+    """Clamp a component to 0..1 and neutralise NaN/inf values."""
+    if value is None:
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(number):
+        return 0.0
+    if number == math.inf:
+        return 1.0
+    if number == -math.inf:
+        return 0.0
+    return clamp(number, 0.0, 1.0)
+
+
+def engagement_rate(
+    likes: int | None,
+    replies: int | None,
+    reposts: int | None,
+    quotes: int | None,
+    views: int | None,
+) -> float | None:
+    """Weighted actions per view, or ``None`` when views are insufficient."""
+    if views is None:
+        return None
+    try:
+        if not math.isfinite(views) or views < ER_MIN_VIEWS:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return engagement_actions(likes, replies, reposts, quotes) / float(views)
+
+
+def effective_virality_weights(has_er: bool) -> dict[str, float]:
+    """Weights for available components, renormalised when ER is absent."""
+    weights = dict(VIRALITY_WEIGHTS)
+    if not has_er:
+        weights.pop("er")
+        total = sum(weights.values())
+        weights = {name: weight / total for name, weight in weights.items()}
+    return weights
+
+
+def virality_components(
+    *,
+    likes: int | None,
+    replies: int | None,
+    reposts: int | None,
+    quotes: int | None,
+    views: int | None,
+    published_at: datetime | None,
+    now: datetime | None = None,
+    snapshots: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """Normalised virality components and the weights used to combine them."""
+    reference = parse_datetime(now) or utcnow()
+    published = parse_datetime(published_at)
+    age = age_hours(published, reference)
+
+    if not any(value is not None for value in (likes, replies, reposts, quotes, views)):
+        signal_age = max(age, 0.75)
+        freshness = max(0.0, 1.0 - signal_age / (24 * 30))
+        return {
+            "mode": "no_metrics",
+            "scale": 0.0,
+            "velocity": 0.0,
+            "freshness": round(freshness, 4),
+            "er": None,
+            "weights": {},
+        }
+
+    weighted = weighted_engagement(likes, replies, reposts, quotes, views)
+    velocity = engagement_velocity(
+        snapshots or (),
+        likes=likes,
+        replies=replies,
+        reposts=reposts,
+        quotes=quotes,
+        views=views,
+        published_at=published,
+        now=reference,
+    )
+    rate = engagement_rate(likes, replies, reposts, quotes, views)
+
+    scale_component = _unit(log_scale(max(weighted, 0.0), SCALE_CEIL))
+    velocity_component = _unit(log_scale(max(velocity, 0.0), VEL_CEIL))
+    freshness_component = _unit(math.exp(-age / FRESHNESS_TAU_HOURS))
+    er_component = (
+        None if rate is None else _unit(rate / ER_TARGET)
+    )
+    weights = effective_virality_weights(er_component is not None)
+
+    return {
+        "mode": "metrics",
+        "scale": round(scale_component, 4),
+        "velocity": round(velocity_component, 4),
+        "freshness": round(freshness_component, 4),
+        "er": None if er_component is None else round(er_component, 4),
+        "weights": {name: round(weight, 4) for name, weight in weights.items()},
+    }
+
+
+def virality_breakdown(
+    *,
+    likes: int | None,
+    replies: int | None,
+    reposts: int | None,
+    quotes: int | None,
+    views: int | None,
+    published_at: datetime | None,
+    search_rank: int | None = None,
+    now: datetime | None = None,
+    snapshots: Sequence[Any] | None = None,
+) -> tuple[float, str, dict[str, Any]]:
+    """Virality score, confidence and the components explaining the score."""
+    reference = parse_datetime(now) or utcnow()
+    published = parse_datetime(published_at)
+    age = age_hours(published, reference)
+
+    if not any(value is not None for value in (likes, replies, reposts, quotes, views)):
+        # Public keyword search returns no engagement counters.  Do not invent
+        # them: rank by the API's TOP order, recency and mark confidence low.
+        signal_age = max(age, 0.75)
+        rank_signal = 22.0 if search_rank is None else max(4.0, 30.0 - search_rank * 0.55)
+        freshness = 16.0 * max(0.0, 1.0 - signal_age / (24 * 30))
+        components = virality_components(
+            likes=likes,
+            replies=replies,
+            reposts=reposts,
+            quotes=quotes,
+            views=views,
+            published_at=published,
+            now=reference,
+        )
+        return round(clamp(rank_signal + freshness), 1), "low", components
+
+    components = virality_components(
+        likes=likes,
+        replies=replies,
+        reposts=reposts,
+        quotes=quotes,
+        views=views,
+        published_at=published,
+        now=reference,
+        snapshots=snapshots,
+    )
+    weights = effective_virality_weights(components["er"] is not None)
+    raw = 100.0 * sum(
+        weight * _unit(components.get(name))
+        for name, weight in weights.items()
+    )
+
+    if all(value is not None for value in (likes, replies, reposts)):
+        confidence = "high" if age <= 24 * 14 else "medium"
+    else:
+        confidence = "medium"
+    return round(clamp(raw), 1), confidence, components
+
+
 def virality_score(
     *,
     likes: int | None,
@@ -356,43 +533,21 @@ def virality_score(
     published_at: datetime | None,
     search_rank: int | None = None,
     now: datetime | None = None,
+    snapshots: Sequence[Any] | None = None,
 ) -> tuple[float, str]:
-    has_metrics = any(value is not None for value in (likes, replies, reposts, quotes, views))
-    age = max(age_hours(published_at, now), 0.75)
-
-    if not has_metrics:
-        # Public keyword search returns no engagement counters.  Do not invent
-        # them: rank by the API's TOP order, recency and mark confidence low.
-        rank_signal = 22.0 if search_rank is None else max(4.0, 30.0 - search_rank * 0.55)
-        freshness = 16.0 * max(0.0, 1.0 - age / (24 * 30))
-        return round(clamp(rank_signal + freshness), 1), "low"
-
-    weighted = _weighted_engagement(likes, replies, reposts, quotes, views)
-    velocity = lifetime_velocity(
+    """Backward-compatible virality tuple ``(score, confidence)``."""
+    score, confidence, _ = virality_breakdown(
         likes=likes,
         replies=replies,
         reposts=reposts,
         quotes=quotes,
         views=views,
         published_at=published_at,
+        search_rank=search_rank,
         now=now,
+        snapshots=snapshots,
     )
-    raw = (
-        log_scale(weighted, 15000.0) * 56.0
-        + log_scale(velocity, 1200.0) * 44.0
-    )
-    if age <= 24:
-        raw *= 1.10
-    elif age <= 72:
-        raw *= 1.05
-    elif age > 24 * 30:
-        raw *= 0.88
-
-    if all(value is not None for value in (likes, replies, reposts)):
-        confidence = "high" if age <= 24 * 14 else "medium"
-    else:
-        confidence = "medium"
-    return round(clamp(raw), 1), confidence
+    return score, confidence
 
 
 def score_post(
@@ -408,10 +563,11 @@ def score_post(
     published_at: datetime | None = None,
     search_rank: int | None = None,
     now: datetime | None = None,
+    snapshots: Sequence[Any] | None = None,
 ) -> ScoreResult:
     topic = classify_topic(text, topic_tag)
     relevance, reasons = relevance_score(text, topic, source_keyword)
-    virality, confidence = virality_score(
+    virality, confidence, components = virality_breakdown(
         likes=likes,
         replies=replies,
         reposts=reposts,
@@ -420,6 +576,7 @@ def score_post(
         published_at=published_at,
         search_rank=search_rank,
         now=now,
+        snapshots=snapshots,
     )
     trend = clamp(virality * 0.58 + relevance * 0.42)
     return ScoreResult(
@@ -429,6 +586,7 @@ def score_post(
         trend_score=round(trend, 1),
         confidence=confidence,
         reasons=reasons,
+        components=components,
     )
 
 

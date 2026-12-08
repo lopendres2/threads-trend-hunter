@@ -382,3 +382,99 @@ KI-029, KI-009, KI-007, KI-008, KI-030. В `ROADMAP.md` этап 10 ссылае
 - `python3 -m unittest discover -s tests -v` — **76 тестов, OK**;
 - `python3 -m compileall -q threads_trend_hunter tests run.py` — OK;
 - коммит не создавался; пользовательская БД и приложение не запускались.
+
+## 15. Trend Intelligence Stage 4 — snapshot velocity в virality (2026-12-08)
+
+`virality_score()` переведён на explainable-формулу из четырёх компонентов.
+Snapshot velocity из Stage 3 используется, если история снимков достаточна;
+иначе сохраняется fallback на lifetime velocity. `trend_score` не менялся.
+
+### 15.1. Формула и параметры
+
+```text
+virality = 100 * (0.35*scale + 0.30*velocity + 0.10*freshness + 0.25*er)
+```
+
+- `scale = log_scale(weighted_engagement, 50000)`, ограничен `0..1`;
+- `velocity = log_scale(engagement_velocity, 2000)`, ограничен `0..1`;
+- `freshness = exp(-age_hours / 72)`, ограничен `0..1`;
+- `er = engagement_actions / views`, только при конечном `views >= 50`
+  (NaN/inf/нечисловые → ER отсутствует);
+- `er_component = er / 0.20`, ограничен `0..1`;
+- при отсутствии ER (`views < 50`, NaN/inf/нечисловые) компонент исключается,
+  а веса
+  `0.35/0.30/0.10` нормализуются к сумме `1.0`;
+- результат ограничен `0..100`; NaN/inf нейтрализуются;
+- `engagement_velocity()` — Stage 3: два последних снимка, дельта
+  weighted engagement, интервал, recency decay `0.5 ** (age / 24)`;
+- fallback на `lifetime_velocity()`: меньше двух снимков, интервал
+  `< 15 минут`, последний снимок старше `48 часов`, будущий/невалидный
+  timestamp;
+- посты без метрик сохраняют прежний low-confidence режим
+  `rank_signal + freshness` и не получают выдуманных компонентов.
+
+Нормализация через `log_scale` выбрана как продолжение прежней формулы
+(она уже использовала `log_scale` для scale и velocity). Параметры вынесены
+в константы `SCALE_CEIL`, `VEL_CEIL`, `ER_TARGET`,
+`FRESHNESS_TAU_HOURS`, `ER_MIN_VIEWS`, `VIRALITY_WEIGHTS`.
+
+### 15.2. Объяснимость
+
+- `ScoreResult.components` содержит `mode`, `scale`, `velocity`,
+  `freshness`, `er`, `weights`.
+- Для постов без метрик `mode="no_metrics"`, `er=None`, `weights={}`.
+- `virality_score()` сохранён как tuple-API `(score, confidence)`;
+  новый `virality_breakdown()` возвращает ещё и компоненты.
+- `score_post()` принимает необязательный `snapshots=`;
+  `TrendService._rescore_all()` передаёт снимки и загружает их через
+  `selectinload`, чтобы не было N+1.
+
+### 15.3. Сравнение 15 demo-постов (text-only)
+
+Старый baseline имел насыщение: 3 поста из 15 имели virality `100.0`.
+Новая формула снижает среднее с `83.4` до `69.9`, максимум — до `89.0`;
+насыщения у 100 нет.
+
+| Пост | virality было → стало | trend было → стало |
+|---|---:|---:|
+| demo-001 | 100.0 → 87.6 | 83.6 → 76.4 |
+| demo-002 | 100.0 → 89.0 | 76.5 → 70.1 |
+| demo-003 | 100.0 → 86.5 | 76.9 → 69.1 |
+| demo-004 | 98.4 → 78.0 | 79.8 → 67.9 |
+| demo-005 | 99.5 → 80.5 | 76.2 → 65.2 |
+| demo-006 | 92.3 → 78.2 | 67.8 → 59.6 |
+| demo-007 | 84.2 → 70.0 | 68.6 → 60.3 |
+| demo-008 | 72.2 → 62.6 | 54.9 → 49.3 |
+| demo-009 | 75.6 → 60.6 | 69.0 → 60.3 |
+| demo-010 | 72.6 → 59.4 | 61.4 → 53.8 |
+| demo-011 | 76.7 → 65.9 | 70.9 → 64.7 |
+| demo-012 | 64.3 → 55.5 | 54.9 → 49.8 |
+| demo-013 | 71.9 → 60.4 | 62.3 → 55.6 |
+| demo-014 | 77.6 → 59.8 | 71.9 → 61.6 |
+| demo-015 | 65.3 → 54.9 | 57.2 → 51.2 |
+
+Порядок изменился умеренно: demo-002 поднялся с 4-го на 2-е место,
+demo-004 опустился со 2-го на 4-е; top-1 (demo-001) не изменился.
+Снижение ожидаемо: старые посты теряют freshness, а lifetime velocity
+больше не маскируется log-насыщением.
+
+### 15.4. Проверки
+
+- `python3 -m unittest discover -s tests -v` — **94 теста, OK**;
+- `python3 -m compileall -q threads_trend_hunter tests run.py` — OK;
+- `git diff --check` — OK;
+- коммит не создавался; пользовательская БД и приложение не запускались.
+
+### 15.5. Риски Stage 4
+
+- `TrendSnapshot` не хранит quotes; в snapshot-дельте quotes = 0.
+- Snapshot velocity зависит от истории: снимки создаются только при
+  изменении метрик, поэтому у части постов будет lifetime fallback.
+- Recency half-life 24 часа и `FRESHNESS_TAU = 72 часа` — выбранные
+  параметры; их влияние проверено только на demo-постах.
+- ER считается по `engagement_actions` без views; при `views < 50`
+  компонент отсутствует, веса нормализуются.
+- Сохранённые в БД `virality_score`/`trend_score` не пересчитываются сами
+  при обновлении кода: новые значения появятся после следующего
+  `_rescore_all()` при сборе трендов (см. KI-038).
+- Реальные Threads API/OAuth/OpenAI по-прежнему не проверялись.

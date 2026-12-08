@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.orm import selectinload
 
 from ..db import Database
 from ..integrations.demo import demo_trend_items
@@ -198,7 +199,9 @@ class TrendService:
         count = 0
         with self.db.session() as session:
             trends = session.scalars(
-                select(TrendPost).where(TrendPost.is_hidden.is_(False))
+                select(TrendPost)
+                .options(selectinload(TrendPost.snapshots))
+                .where(TrendPost.is_hidden.is_(False))
             ).all()
             for trend in trends:
                 result = score_post(
@@ -213,6 +216,7 @@ class TrendService:
                     published_at=trend.published_at,
                     search_rank=trend.search_rank,
                     now=now,
+                    snapshots=trend.snapshots,
                 )
                 trend.topic = result.topic
                 trend.relevance_score = result.relevance

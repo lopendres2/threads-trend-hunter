@@ -53,7 +53,8 @@
 - [x] Фильтры 24 ч / 7 дней / 30 дней.
 - [x] Темы, форматы, relevance/virality/trend_score.
 - [~] Spam-фильтр: код есть, отдельного теста нет.
-- [~] Snapshots при изменении метрик: код есть, отдельного теста нет.
+- [x] Snapshots при изменении метрик: код и тесты есть.
+- [x] Snapshot velocity в virality: recency decay, lifetime fallback, components.
 - [x] Честный low-confidence режим без метрик.
 - [~] Реальный keyword search и обработка ошибок прав.
 - [~] AI-enrichment топ-12 трендов.
