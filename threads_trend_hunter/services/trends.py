@@ -15,7 +15,7 @@ from ..integrations.threads_api import ThreadsAPI, ThreadsAPIError
 from ..models import SyncRun, TrendPost, TrendSnapshot
 from ..utils import age_hours, parse_datetime, utcnow
 from .ai import AIService
-from .scoring import TOPIC_LABELS, classify_topic, score_post
+from .scoring import ENGAGEMENT_WEIGHTS, TOPIC_LABELS, classify_topic, score_post
 from .settings import SettingsService
 
 log = logging.getLogger("threads_trend_hunter.trends")
@@ -157,6 +157,7 @@ class TrendService:
                     trend.likes != likes
                     or trend.replies != replies
                     or trend.reposts != reposts
+                    or trend.quotes != quotes
                     or trend.views != views
                 )
                 trend.likes = likes
@@ -286,14 +287,14 @@ class TrendService:
                 )
             if saved_only:
                 stmt = stmt.where(TrendPost.is_saved.is_(True))
+            engagement_expr = sum(
+                func.coalesce(getattr(TrendPost, name), 0) * weight
+                for name, weight in ENGAGEMENT_WEIGHTS.items()
+            )
             order = {
                 "score": TrendPost.trend_score.desc(),
                 "recent": TrendPost.published_at.desc(),
-                "engagement": (
-                    func.coalesce(TrendPost.likes, 0)
-                    + func.coalesce(TrendPost.replies, 0) * 2
-                    + func.coalesce(TrendPost.reposts, 0) * 3
-                ).desc(),
+                "engagement": engagement_expr.desc(),
                 "relevance": TrendPost.relevance_score.desc(),
             }.get(sort, TrendPost.trend_score.desc())
             stmt = stmt.order_by(order, TrendPost.collected_at.desc()).limit(limit)

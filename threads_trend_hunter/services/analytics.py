@@ -11,14 +11,33 @@ from sqlalchemy import func, select
 from ..db import Database
 from ..models import AccountAnalysis, GeneratedPost, OwnPost, Publication, TrendPost
 from ..utils import local_datetime, utcnow
-from .scoring import classify_format, classify_topic
+from .scoring import classify_format, classify_topic, engagement_actions
 from .settings import SettingsService
 
 log = logging.getLogger("threads_trend_hunter.analytics")
 
 
 def engagement_of(likes: int | None, replies: int | None, reposts: int | None, quotes: int | None = None) -> int:
-    return (likes or 0) + (replies or 0) * 2 + (reposts or 0) * 3 + (quotes or 0) * 2
+    """Backward-compatible integer wrapper around the shared action weights."""
+    return int(round(engagement_actions(likes, replies, reposts, quotes)))
+
+
+def _rate_block(posts: list[OwnPost]) -> dict:
+    """ER over posts with known positive views, plus explicit coverage/cap."""
+    total = len(posts)
+    measured = [post for post in posts if (post.views or 0) > 0]
+    measured_views = sum(post.views or 0 for post in measured)
+    measured_engagement = sum(
+        engagement_actions(post.likes, post.replies, post.reposts, post.quotes)
+        for post in measured
+    )
+    raw_rate = measured_engagement / measured_views * 100 if measured_views else 0.0
+    return {
+        "engagement_rate": round(min(raw_rate, 100.0), 2),
+        "engagement_rate_raw": round(raw_rate, 2),
+        "engagement_rate_capped": raw_rate > 100.0,
+        "views_coverage": round(len(measured) / total, 3) if total else 0.0,
+    }
 
 
 class AnalyticsService:
@@ -163,11 +182,17 @@ class AnalyticsService:
         replies = sum(post.replies or 0 for post in posts)
         reposts = sum(post.reposts or 0 for post in posts)
         quotes = sum(post.quotes or 0 for post in posts)
-        engagement = sum(
-            engagement_of(post.likes, post.replies, post.reposts, post.quotes) for post in posts
+        engagement = int(
+            round(
+                sum(
+                    engagement_actions(
+                        post.likes, post.replies, post.reposts, post.quotes
+                    )
+                    for post in posts
+                )
+            )
         )
-        measured_views = sum(post.views or 0 for post in posts if post.views)
-        return {
+        result = {
             "posts": len(posts),
             "views": views,
             "likes": likes,
@@ -176,8 +201,9 @@ class AnalyticsService:
             "quotes": quotes,
             "engagement": engagement,
             "avg_engagement": round(engagement / len(posts), 1) if posts else 0,
-            "engagement_rate": round(engagement / measured_views * 100, 2) if measured_views else 0,
         }
+        result.update(_rate_block(posts))
+        return result
 
     def _group(self, posts: list[OwnPost], *, key: str) -> list[dict]:
         buckets: dict[str, list[OwnPost]] = defaultdict(list)
@@ -188,22 +214,24 @@ class AnalyticsService:
             buckets[label].append(post)
         result = []
         for label, items in buckets.items():
-            total_eng = sum(
-                engagement_of(p.likes, p.replies, p.reposts, p.quotes) for p in items
+            total_eng = int(
+                round(
+                    sum(
+                        engagement_actions(p.likes, p.replies, p.reposts, p.quotes)
+                        for p in items
+                    )
+                )
             )
             total_views = sum(p.views or 0 for p in items)
-            result.append(
-                {
-                    "label": label,
-                    "count": len(items),
-                    "engagement": total_eng,
-                    "avg_engagement": round(total_eng / len(items), 1) if items else 0,
-                    "views": total_views,
-                    "engagement_rate": round(total_eng / total_views * 100, 2)
-                    if total_views
-                    else 0,
-                }
-            )
+            row = {
+                "label": label,
+                "count": len(items),
+                "engagement": total_eng,
+                "avg_engagement": round(total_eng / len(items), 1) if items else 0,
+                "views": total_views,
+            }
+            row.update(_rate_block(items))
+            result.append(row)
         return sorted(result, key=lambda row: row["avg_engagement"], reverse=True)
 
     def _best_time(self, posts: list[OwnPost]) -> dict:

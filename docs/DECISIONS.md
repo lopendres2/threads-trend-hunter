@@ -267,3 +267,36 @@ UI не предлагает изображения/видео/карусель.
 
 **Последствия.** Архитектура готова концептуально, но абстрактного интерфейса
 провайдера и второй реализации пока нет.
+
+---
+
+## ADR-018. Единая формула вовлечения и ER (Stage 1)
+
+**Статус:** принято, реализовано; live-данные не проверялись.
+
+**Контекст.** В проекте одновременно существовали разные веса вовлечения:
+scoring (`likes + 2.2·replies + 3.0·reposts + 2.2·quotes + 0.02·views`),
+analytics (`2/3/2`), сортировка `engagement` (`2/3` без quotes/views) и
+`TrendPost.engagement_total` (простая сумма, включая views). ER в аналитике
+делил вовлечение на просмотры только части постов и мог превышать 100%.
+
+**Решение.**
+- Единственный источник весов — `services/scoring.py`:
+  `ENGAGEMENT_WEIGHTS = {likes: 1.0, replies: 2.2, reposts: 3.0, quotes: 2.2}`,
+  `VIEWS_WEIGHT = 0.02`.
+- `engagement_actions()` — взвешенные действия без просмотров (основа ER);
+  `weighted_engagement()` — действия + `0.02·views` (основа абсолютного
+  масштаба/виральности).
+- `analytics.engagement_of()` и `TrendPost.engagement_total` стали
+  совместимыми обёртками над `engagement_actions()`.
+- ER считается только по постам с `views > 0`; в ответ добавлены
+  `views_coverage`, `engagement_rate_raw`, `engagement_rate_capped`.
+  На отображении ER ограничен 100%, исходное значение сохранено рядом.
+- Сортировка `sort="engagement"` использует те же веса, включая quotes.
+
+**Последствия.** Формулы `virality_score`/`trend_score` не изменились.
+Числа engagement/ER в аналитике могут измениться — это ожидаемо. `quotes`
+теперь входят в определение изменения метрик, но `TrendSnapshot` пока не
+хранит quotes (схема БД не менялась). UI не выводит raw/capped/coverage;
+это отдельная задача. Старые вызовы `engagement_of`,
+`_weighted_engagement` и `describe_metrics` остаются совместимыми.

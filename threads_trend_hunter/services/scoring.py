@@ -175,6 +175,41 @@ def relevance_score(text: str, topic: str, source_keyword: str = "") -> tuple[fl
     return round(clamp(score), 1), reasons
 
 
+ENGAGEMENT_WEIGHTS: dict[str, float] = {
+    "likes": 1.0,
+    "replies": 2.2,
+    "reposts": 3.0,
+    "quotes": 2.2,
+}
+VIEWS_WEIGHT = 0.02
+
+
+def engagement_actions(
+    likes: int | None,
+    replies: int | None,
+    reposts: int | None,
+    quotes: int | None,
+) -> float:
+    """Weighted actions without views — the single source for engagement/ER."""
+    return (
+        (likes or 0) * ENGAGEMENT_WEIGHTS["likes"]
+        + (replies or 0) * ENGAGEMENT_WEIGHTS["replies"]
+        + (reposts or 0) * ENGAGEMENT_WEIGHTS["reposts"]
+        + (quotes or 0) * ENGAGEMENT_WEIGHTS["quotes"]
+    )
+
+
+def weighted_engagement(
+    likes: int | None,
+    replies: int | None,
+    reposts: int | None,
+    quotes: int | None,
+    views: int | None,
+) -> float:
+    """Absolute weighted engagement including views (scale/virality input)."""
+    return engagement_actions(likes, replies, reposts, quotes) + (views or 0) * VIEWS_WEIGHT
+
+
 def _weighted_engagement(
     likes: int | None,
     replies: int | None,
@@ -182,13 +217,8 @@ def _weighted_engagement(
     quotes: int | None,
     views: int | None,
 ) -> float:
-    return (
-        (likes or 0)
-        + (replies or 0) * 2.2
-        + (reposts or 0) * 3.0
-        + (quotes or 0) * 2.2
-        + (views or 0) * 0.02
-    )
+    """Backward-compatible alias for :func:`weighted_engagement`."""
+    return weighted_engagement(likes, replies, reposts, quotes, views)
 
 
 def virality_score(
@@ -295,12 +325,17 @@ def describe_metrics(
     replies: int | None,
     reposts: int | None,
     views: int | None,
+    quotes: int | None = None,
 ) -> dict[str, Any]:
     return {
         "likes": likes,
         "replies": replies,
         "reposts": reposts,
+        "quotes": quotes,
         "views": views,
-        "engagement": _weighted_engagement(likes, replies, reposts, None, views),
-        "has_metrics": any(value is not None for value in (likes, replies, reposts, views)),
+        "engagement_actions": engagement_actions(likes, replies, reposts, quotes),
+        "engagement": weighted_engagement(likes, replies, reposts, quotes, views),
+        "has_metrics": any(
+            value is not None for value in (likes, replies, reposts, quotes, views)
+        ),
     }

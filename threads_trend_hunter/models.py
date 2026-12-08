@@ -139,9 +139,15 @@ class TrendPost(Base):
 
     @property
     def engagement_total(self) -> int:
-        return sum(
-            value or 0
-            for value in (self.likes, self.replies, self.reposts, self.quotes, self.views)
+        """Weighted actions only (no views), matching the shared formula."""
+        from .services.scoring import engagement_actions
+
+        return int(
+            round(
+                engagement_actions(
+                    self.likes, self.replies, self.reposts, self.quotes
+                )
+            )
         )
 
 

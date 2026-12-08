@@ -1,7 +1,8 @@
 # STATUS.md — текущее состояние
 
-Дата среза: **2026-12-07**. Проект: `/home/anton/Documents/Default Project`.
-Проект **не является git-репозиторием**; коммитов, CI и истории изменений нет.
+Дата среза: **2026-12-08**. Проект: `/home/anton/Documents/Default Project`.
+Проект инициализирован как git-репозиторий (ветка `main`, HEAD
+`3fadeb2 stabilization-wave-1`); CI по-прежнему нет.
 
 ## 1. Краткий вывод
 
@@ -242,5 +243,56 @@ KI-029, KI-009, KI-007, KI-008, KI-030. В `ROADMAP.md` этап 10 ссылае
 - `QT_QPA_PLATFORM=offscreen timeout 5 python3 -m threads_trend_hunter` —
   приложение стартует, планировщик запускается, код `124` — ожидаемый таймаут.
 
-Git по-прежнему не инициализирован; для `git init` нужно отдельное разрешение.
-`ROADMAP.md` в этой волне не обновлялся и содержит старые ID этапа 10.
+На момент волны 1 git ещё не был инициализирован; затем репозиторий создан
+(ветка `main`, HEAD `3fadeb2 stabilization-wave-1`). `ROADMAP.md` в этой
+волне не обновлялся и содержит старые ID этапа 10.
+
+## 12. Trend Intelligence Stage 0 + Stage 1 (2026-12-08)
+
+Выполнены только baseline и унификация формул вовлечения. Формулы
+`virality_score` и `trend_score`, веса, пороги и алгоритм ранжирования **не
+менялись**; snapshot velocity не внедрялась; схема БД, UI, публикации,
+календарь и генерация не затрагивались.
+
+### 12.1. Stage 0 — baseline
+
+- `tests/fixtures/demo_scores_baseline.json` — 15 demo-постов, фиксированное
+  время `2026-12-07T12:00:00`, поля `topic`, `relevance`, `virality`,
+  `trend_score`, `confidence`, `reasons`.
+- `tests/test_scoring_baseline.py` — сравнивает текущий расчёт с fixture.
+- После Stage 1 все 15 постов совпали по `trend_score`, `virality_score`,
+  `relevance_score`, теме и `confidence` (0 изменений).
+
+### 12.2. Stage 1 — единые метрики
+
+| Файл | Изменение |
+|---|---|
+| `services/scoring.py` | `ENGAGEMENT_WEIGHTS`, `VIEWS_WEIGHT`, `engagement_actions()`, `weighted_engagement()`; `_weighted_engagement()` оставлен alias-ом; `describe_metrics()` учитывает quotes и отдаёт `engagement_actions` |
+| `services/analytics.py` | `engagement_of()` — alias над общей формулой; `_rate_block()` считает ER только по постам с `views > 0`, добавлены `views_coverage`, `engagement_rate_raw`, `engagement_rate_capped`; `_aggregate()`/`_group()` используют общую формулу; ER ограничен 100% на отображении |
+| `services/trends.py` | `metrics_changed` учитывает `quotes`; сортировка `sort="engagement"` использует `ENGAGEMENT_WEIGHTS` (включая quotes) |
+| `models.py` | `TrendPost.engagement_total` = взвешенные действия без просмотров |
+
+### 12.3. Проверки
+
+- `python3 -m unittest discover -s tests -v` — **48 тестов, OK**;
+- `python3 -m compileall -q threads_trend_hunter tests run.py` — OK;
+- `QT_QPA_PLATFORM=offscreen python3 -m unittest tests.test_ui_smoke -v` — OK;
+- baseline-сравнение 15 demo-постов — расхождений нет;
+- коммит не создавался.
+
+### 12.4. Ограничения Stage 1
+
+- `TrendSnapshot` не хранит `quotes`: изменение только quotes создаёт
+  снапшот, но будущая дельта по quotes в нём не отражается.
+- UI аналитики показывает уже ограниченный ER (≤100%), но пока не выводит
+  `engagement_rate_raw`, `engagement_rate_capped` и `views_coverage`.
+- `TrendPost.engagement_total` лениво импортирует `scoring`, чтобы не
+  дублировать веса; это осознанный компромисс ради единого источника истины.
+- При smoke-запуске приложения планировщик выполнил автосбор в пользовательском
+  demo-каталоге: у всех 15 demo-трендов обновились `last_seen_at`, `published_at`
+  и `raw_json.timestamp`, изменился `last_trend_sync`, добавлена запись
+  `SyncRun` id=4. Метрики, оценки, темы, `confidence`, публикации, генерация и
+  схема БД не менялись. Причина сдвига `published_at`: `demo_trend_items()`
+  заново строит timestamp относительно `now`, а `_upsert()` перезаписывает
+  `published_at` при каждом сборе (см. KI-034).
+- Реальные Threads API/OAuth/OpenAI по-прежнему не проверены (нет ключей).
