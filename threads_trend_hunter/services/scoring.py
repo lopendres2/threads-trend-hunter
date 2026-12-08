@@ -100,6 +100,15 @@ def keyword_hits(text: str, keywords: tuple[str, ...]) -> int:
 
 
 def classify_topic(text: str, topic_tag: str = "") -> str:
+    """Classify a post topic.
+
+    A known explicit ``topic_tag`` is authoritative and wins over keyword
+    heuristics. Unknown or empty tags keep the previous text-based behaviour.
+    """
+    tag = normalize_text(topic_tag)
+    if tag in TOPIC_LABELS:
+        return tag
+
     haystack = f"{text} {topic_tag}"
     scores: dict[str, int] = {}
     for topic, keywords in TOPIC_KEYWORDS.items():

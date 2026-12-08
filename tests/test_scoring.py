@@ -18,6 +18,53 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(classify_topic("Мой свитер спицами наконец готов"), "одежда")
         self.assertEqual(classify_topic("Просто мысли о жизни"), "другое")
 
+    def test_known_topic_tag_overrides_heuristic(self):
+        self.assertEqual(
+            classify_topic("Связала вязаную сумку крючком за три вечера", "продажи"),
+            "продажи",
+        )
+        self.assertEqual(
+            classify_topic("Мой свитер спицами наконец готов", "вязание"), "вязание"
+        )
+
+    def test_topic_tag_is_normalized(self):
+        self.assertEqual(
+            classify_topic("Связала вязаную сумку крючком", "  ВЯЗАНИЕ  "), "вязание"
+        )
+
+    def test_unknown_topic_tag_falls_back_to_text(self):
+        self.assertEqual(
+            classify_topic("Связала вязаную сумку крючком", "неизвестный-тег"),
+            "сумки",
+        )
+
+    def test_empty_topic_tag_falls_back_to_text(self):
+        self.assertEqual(classify_topic("Мой свитер спицами наконец готов", ""), "одежда")
+        self.assertEqual(
+            classify_topic("Мой свитер спицами наконец готов", "   "), "одежда"
+        )
+
+    def test_missing_topic_tag_falls_back_to_text(self):
+        self.assertEqual(classify_topic("Просто мысли о жизни"), "другое")
+
+    def test_topic_tag_priority_keeps_non_topic_scores(self):
+        text = "Связала вязаную сумку крючком: три вечера, две примерки"
+        metrics = {
+            "likes": 100,
+            "replies": 10,
+            "reposts": 5,
+            "quotes": 2,
+            "views": 1000,
+            "published_at": utcnow(),
+        }
+        tagged = score_post(text, "продажи", **metrics)
+        text_only = score_post(text, "", **metrics)
+        self.assertEqual(tagged.topic, "продажи")
+        self.assertEqual(text_only.topic, "сумки")
+        self.assertEqual(tagged.virality, text_only.virality)
+        self.assertEqual(tagged.confidence, text_only.confidence)
+        self.assertEqual(tagged.reasons, text_only.reasons)
+
     def test_relevance_knitting_beats_unrelated(self):
         knitting = score_post(
             "Показываю вязаную сумку крючком: три вечера, две примерки. А вы что вяжете?",
