@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -15,7 +15,13 @@ from ..integrations.threads_api import ThreadsAPI, ThreadsAPIError
 from ..models import SyncRun, TrendPost, TrendSnapshot
 from ..utils import age_hours, parse_datetime, utcnow
 from .ai import AIService
-from .scoring import ENGAGEMENT_WEIGHTS, TOPIC_LABELS, classify_topic, score_post
+from .scoring import (
+    ENGAGEMENT_WEIGHTS,
+    TOPIC_LABELS,
+    classify_topic,
+    engagement_velocity,
+    score_post,
+)
 from .settings import SettingsService
 
 log = logging.getLogger("threads_trend_hunter.trends")
@@ -303,6 +309,21 @@ class TrendService:
     def get(self, trend_id: int) -> TrendPost | None:
         with self.db.session() as session:
             return session.get(TrendPost, trend_id)
+
+    def snapshot_velocity(
+        self, trend: TrendPost, *, now: datetime | None = None
+    ) -> float:
+        """Snapshot-based engagement velocity for an attached TrendPost."""
+        return engagement_velocity(
+            trend.snapshots,
+            likes=trend.likes,
+            replies=trend.replies,
+            reposts=trend.reposts,
+            quotes=trend.quotes,
+            views=trend.views,
+            published_at=trend.published_at,
+            now=now,
+        )
 
     def top_trends(self, limit: int = 5, period_hours: int = 24 * 7) -> list[TrendPost]:
         return self.list_trends(period_hours=period_hours, limit=limit)

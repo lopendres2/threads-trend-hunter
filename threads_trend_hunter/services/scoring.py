@@ -7,11 +7,12 @@ later, but a failed API key must never break ranking.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from ..utils import age_hours, clamp, log_scale
+from ..utils import age_hours, clamp, log_scale, parse_datetime, utcnow
 
 TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
     "вязание": (
@@ -230,6 +231,121 @@ def _weighted_engagement(
     return weighted_engagement(likes, replies, reposts, quotes, views)
 
 
+SNAPSHOT_MIN_INTERVAL_HOURS = 0.25
+SNAPSHOT_MAX_AGE_HOURS = 48.0
+SNAPSHOT_RECENCY_HALF_LIFE_HOURS = 24.0
+
+
+def lifetime_velocity(
+    *,
+    likes: int | None,
+    replies: int | None,
+    reposts: int | None,
+    quotes: int | None,
+    views: int | None,
+    published_at: datetime | None,
+    now: datetime | None = None,
+) -> float:
+    """Engagement per hour over the whole lifetime of a post."""
+    weighted = weighted_engagement(likes, replies, reposts, quotes, views)
+    reference = parse_datetime(now) or utcnow()
+    published = parse_datetime(published_at)
+    age = max(age_hours(published, reference), 0.75)
+    return weighted / age
+
+
+def recency_decay(age: float) -> float:
+    """Exponential decay for the age of the latest snapshot.
+
+    The value is 1.0 at the snapshot time, 0.5 after one day and 0.25 after
+    two days.  It is only applied to snapshot-based velocity.
+    """
+    if age <= 0:
+        return 1.0
+    return 0.5 ** (age / SNAPSHOT_RECENCY_HALF_LIFE_HOURS)
+
+
+def snapshot_engagement(snapshot: Any) -> float:
+    """Weighted engagement stored in a snapshot.
+
+    ``TrendSnapshot`` does not persist quotes, so they default to zero for
+    database snapshots while remaining supported for callers that provide them.
+    """
+    return weighted_engagement(
+        getattr(snapshot, "likes", None),
+        getattr(snapshot, "replies", None),
+        getattr(snapshot, "reposts", None),
+        getattr(snapshot, "quotes", None),
+        getattr(snapshot, "views", None),
+    )
+
+
+def _snapshot_time(snapshot: Any) -> datetime | None:
+    """Parse a snapshot timestamp into naive UTC, or ``None`` if invalid."""
+    return parse_datetime(getattr(snapshot, "captured_at", None))
+
+
+def engagement_velocity(
+    snapshots: Sequence[Any],
+    *,
+    likes: int | None = None,
+    replies: int | None = None,
+    reposts: int | None = None,
+    quotes: int | None = None,
+    views: int | None = None,
+    published_at: datetime | None = None,
+    now: datetime | None = None,
+) -> float:
+    """Engagement growth per hour from the two latest snapshots.
+
+    The delta between the two most recent snapshots is divided by their time
+    interval and scaled by :func:`recency_decay` for the latest snapshot age.
+
+    Falls back to :func:`lifetime_velocity` when there are fewer than two
+    snapshots, the interval is below 15 minutes, the latest snapshot is older
+    than 48 hours, or a timestamp is invalid/in the future.  Missing history is
+    therefore not reported as zero velocity.
+    """
+    fallback = lifetime_velocity(
+        likes=likes,
+        replies=replies,
+        reposts=reposts,
+        quotes=quotes,
+        views=views,
+        published_at=published_at,
+        now=now,
+    )
+    points = [
+        snapshot
+        for snapshot in (snapshots or ())
+        if _snapshot_time(snapshot) is not None
+    ]
+    if len(points) < 2:
+        return fallback
+
+    points.sort(key=lambda snapshot: _snapshot_time(snapshot) or datetime.min)
+    previous, latest = points[-2], points[-1]
+    previous_at = _snapshot_time(previous)
+    latest_at = _snapshot_time(latest)
+    if previous_at is None or latest_at is None:
+        return fallback
+    reference = parse_datetime(now) or utcnow()
+    interval = (latest_at - previous_at).total_seconds() / 3600.0
+    age = (reference - latest_at).total_seconds() / 3600.0
+
+    if (
+        interval < SNAPSHOT_MIN_INTERVAL_HOURS
+        or age < 0
+        or age > SNAPSHOT_MAX_AGE_HOURS
+    ):
+        return fallback
+
+    delta = snapshot_engagement(latest) - snapshot_engagement(previous)
+    if delta <= 0:
+        return 0.0
+    return (delta / interval) * recency_decay(age)
+
+
 def virality_score(
     *,
     likes: int | None,
@@ -252,7 +368,15 @@ def virality_score(
         return round(clamp(rank_signal + freshness), 1), "low"
 
     weighted = _weighted_engagement(likes, replies, reposts, quotes, views)
-    velocity = weighted / age
+    velocity = lifetime_velocity(
+        likes=likes,
+        replies=replies,
+        reposts=reposts,
+        quotes=quotes,
+        views=views,
+        published_at=published_at,
+        now=now,
+    )
     raw = (
         log_scale(weighted, 15000.0) * 56.0
         + log_scale(velocity, 1200.0) * 44.0
