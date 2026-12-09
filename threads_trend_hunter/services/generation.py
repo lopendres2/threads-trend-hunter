@@ -8,7 +8,7 @@ import uuid
 from sqlalchemy import select
 
 from ..db import Database
-from ..models import AccountAnalysis, GeneratedPost, Publication, TrendPost
+from ..models import Account, AccountAnalysis, GeneratedPost, Publication, TrendPost
 from ..utils import utcnow
 from .ai import AIService
 from .scoring import classify_format
@@ -44,23 +44,52 @@ class GenerationService:
         self.accounts = accounts
 
     def generate(self, trend_id: int, *, count: int = 3) -> list[GeneratedPost]:
+        account = self.accounts.active_account()
+        account_id = account.id if account else None
         with self.db.session() as session:
             trend = session.get(TrendPost, trend_id)
             if trend is None:
                 raise ValueError("Тренд не найден.")
-            analysis = session.scalars(
-                select(AccountAnalysis)
-                .order_by(AccountAnalysis.created_at.desc())
-                .limit(1)
-            ).first()
-            variants = self.ai.generate_variants(trend, analysis, count=count)
-            generation_key = uuid.uuid4().hex[:12]
-            account = self.accounts.active_account()
+            analysis = None
+            if account_id is not None:
+                analysis = session.scalars(
+                    select(AccountAnalysis)
+                    .where(AccountAnalysis.account_id == account_id)
+                    .order_by(
+                        AccountAnalysis.created_at.desc(),
+                        AccountAnalysis.id.desc(),
+                    )
+                    .limit(1)
+                ).first()
+            # Close the read transaction before the network AI call.  The
+            # detached objects contain everything the prompt needs.
+            trend_snapshot = (trend.text, trend.topic, trend.ai_notes)
+            session.expunge(trend)
+            if analysis is not None:
+                session.expunge(analysis)
+
+        variants = self.ai.generate_variants(trend, analysis, count=count)
+        generation_key = uuid.uuid4().hex[:12]
+
+        with self.db.session() as session:
+            stored_trend = session.get(TrendPost, trend_id)
+            if stored_trend is None:
+                raise ValueError(
+                    "Тренд был удалён во время генерации. Варианты не сохранены."
+                )
+            if (stored_trend.text, stored_trend.topic, stored_trend.ai_notes) != trend_snapshot:
+                raise ValueError(
+                    "Тренд изменился во время генерации. Варианты не сохранены."
+                )
+            if account_id is not None and session.get(Account, account_id) is None:
+                # The account disappeared while the AI request was running.
+                # Keep the generated text, but do not reference a missing row.
+                account_id = None
             posts: list[GeneratedPost] = []
             for index, variant in enumerate(variants, 1):
                 post = GeneratedPost(
-                    trend_post_id=trend.id,
-                    account_id=account.id if account else None,
+                    trend_post_id=stored_trend.id,
+                    account_id=account_id,
                     variant_index=index,
                     generation_key=generation_key,
                     text=variant.text,
@@ -179,7 +208,21 @@ class GenerationService:
         self.set_status(post_id, "saved")
 
     def reject(self, post_id: int) -> None:
-        self.set_status(post_id, "rejected")
+        with self.db.session() as session:
+            post = session.get(GeneratedPost, post_id)
+            if post is None:
+                raise ValueError("Вариант не найден.")
+            publication = session.scalar(
+                select(Publication).where(Publication.generated_post_id == post.id)
+            )
+            if publication is not None and publication.status in {
+                "scheduled",
+                "awaiting_approval",
+            }:
+                publication.status = "cancelled"
+                publication.last_error = ""
+            post.status = "rejected"
+            post.updated_at = utcnow()
 
     def duplicate_as_draft(self, post_id: int) -> GeneratedPost:
         with self.db.session() as session:

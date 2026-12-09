@@ -23,11 +23,21 @@ from ...utils import format_count, local_str
 from ..dialogs import ScheduleDialog, confirm_publish
 from ..widgets import Badge, BasePage, Card, EmptyState, PageHeader, clear_layout
 
+GENERATOR_PERIOD_HOURS = 24 * 7
+GENERATOR_MIN_RELEVANCE = 35.0
+DEFAULT_SOURCE_TEXT = "Сначала соберите тренды в Trend Hunter."
+GENERATOR_EMPTY_TEXT = (
+    f"Нет подходящих трендов: нужен пост не старше "
+    f"{GENERATOR_PERIOD_HOURS // 24} дней с релевантностью не ниже "
+    f"{GENERATOR_MIN_RELEVANCE:.0f}. Соберите тренды заново или откройте Trend Hunter."
+)
+
 
 class GeneratorPage(BasePage):
     def __init__(self, context, signals, parent=None) -> None:
         super().__init__(context, signals, parent)
         self.current_trend_id: int | None = None
+        self._empty_source_text = DEFAULT_SOURCE_TEXT
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
@@ -108,12 +118,15 @@ class GeneratorPage(BasePage):
     def set_trend(self, trend_id: int) -> None:
         self.current_trend_id = trend_id
         self._load_trends(select_id=trend_id)
-        self._load_trend(trend_id)
+        self._load_trend(self.current_trend_id)
         self._load_variants()
 
     def refresh(self) -> None:
         self.ai_banner.setVisible(not self.context.ai.configured)
-        analysis = self.context.accounts.latest_analysis()
+        account = self.context.accounts.active_account()
+        analysis = (
+            self.context.accounts.latest_analysis(account.id) if account else None
+        )
         if analysis:
             self.account_hint.setText(
                 f"Стиль аккаунта: {analysis.tone or 'не определён'} · "
@@ -130,7 +143,11 @@ class GeneratorPage(BasePage):
         self._load_variants()
 
     def _load_trends(self, select_id: int | None = None) -> None:
-        trends = self.context.trends.list_trends(limit=60)
+        trends = self.context.trends.list_trends(
+            limit=60,
+            period_hours=GENERATOR_PERIOD_HOURS,
+            min_relevance=GENERATOR_MIN_RELEVANCE,
+        )
         current = select_id or self.trend_combo.currentData()
         self.trend_combo.blockSignals(True)
         self.trend_combo.clear()
@@ -142,9 +159,14 @@ class GeneratorPage(BasePage):
                 trend.id,
             )
         index = self.trend_combo.findData(current)
+        if index < 0 and trends:
+            index = 0
         if index >= 0:
             self.trend_combo.setCurrentIndex(index)
             self.current_trend_id = self.trend_combo.itemData(index)
+        else:
+            self.current_trend_id = None
+        self._empty_source_text = DEFAULT_SOURCE_TEXT if trends else GENERATOR_EMPTY_TEXT
         self.trend_combo.blockSignals(False)
 
     def _on_trend_changed(self, _index: int) -> None:
@@ -157,7 +179,7 @@ class GeneratorPage(BasePage):
 
     def _load_trend(self, trend_id: int | None) -> None:
         if trend_id is None:
-            self.original_text.setText("Сначала соберите тренды в Trend Hunter.")
+            self.original_text.setText(self._empty_source_text)
             self.original_meta.setText("")
             self.ai_note.setText("")
             self.topic_badge.setText("—")
@@ -184,7 +206,7 @@ class GeneratorPage(BasePage):
         clear_layout(self.variants_layout)
         if self.current_trend_id is None:
             self.variants_layout.addWidget(
-                EmptyState("Нет источника", "Выберите популярный пост в Trend Hunter.")
+                EmptyState("Нет источника для генерации", self._empty_source_text)
             )
             return
         variants = self.context.generation.latest_batch(self.current_trend_id)
@@ -291,7 +313,7 @@ class GeneratorPage(BasePage):
         publish.clicked.connect(
             lambda _=False, pid=post.id, ed=editor: self._publish(pid, ed)
         )
-        publish.setEnabled(post.status not in {"published", "publishing"})
+        publish.setEnabled(post.status not in {"published", "publishing", "rejected"})
         actions.addWidget(publish)
         layout.addLayout(actions)
 

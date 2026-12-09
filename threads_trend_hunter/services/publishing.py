@@ -66,6 +66,8 @@ class PublishingService:
             post = session.get(GeneratedPost, generated_post_id)
             if post is None:
                 raise ValueError("Пост для публикации не найден.")
+            if post.status == "rejected":
+                raise ValueError("Отклонённый пост нельзя запланировать.")
             text = validate_threads_text(post.text)
             trend = session.get(TrendPost, post.trend_post_id) if post.trend_post_id else None
             manual = (
@@ -102,6 +104,8 @@ class PublishingService:
             post = session.get(GeneratedPost, generated_post_id)
             if post is None:
                 raise ValueError("Пост не найден.")
+            if post.status == "rejected":
+                raise ValueError("Отклонённый пост нельзя опубликовать.")
             publication = session.scalar(
                 select(Publication).where(Publication.generated_post_id == post.id)
             )
@@ -121,6 +125,10 @@ class PublishingService:
                     raise ValueError("Публикация уже выполнена.")
                 if publication.status == "publishing":
                     raise ValueError("Публикация уже выполняется.")
+                if publication.generated_post_id:
+                    post = session.get(GeneratedPost, publication.generated_post_id)
+                    if post is not None and post.status == "rejected":
+                        raise ValueError("Отклонённый пост нельзя опубликовать.")
                 publication.status = "publishing"
                 publication.attempts = (publication.attempts or 0) + 1
                 publication.last_error = ""
@@ -241,6 +249,15 @@ class PublishingService:
                 ).all()
             )
             for publication in due:
+                post = (
+                    session.get(GeneratedPost, publication.generated_post_id)
+                    if publication.generated_post_id
+                    else None
+                )
+                if post is not None and post.status == "rejected":
+                    publication.status = "cancelled"
+                    publication.last_error = "Пост отклонён."
+                    continue
                 # The per-publication manual flag always wins.  The global
                 # auto-publish switch is an additional safety gate: without it,
                 # even a publication marked "automatic" waits for a human.
@@ -248,10 +265,8 @@ class PublishingService:
                     "auto_publish_enabled", False
                 ):
                     publication.status = "awaiting_approval"
-                    if publication.generated_post_id:
-                        post = session.get(GeneratedPost, publication.generated_post_id)
-                        if post:
-                            post.status = "awaiting_approval"
+                    if post:
+                        post.status = "awaiting_approval"
                     awaiting += 1
         if awaiting:
             log.info("Ожидают ручного подтверждения: %d", awaiting)

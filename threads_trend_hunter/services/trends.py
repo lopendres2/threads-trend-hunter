@@ -274,6 +274,7 @@ class TrendService:
         limit: int = 100,
         include_hidden: bool = False,
         saved_only: bool = False,
+        min_relevance: float | None = None,
     ) -> list[TrendPost]:
         with self.db.session() as session:
             stmt = select(TrendPost)
@@ -283,6 +284,8 @@ class TrendService:
                 stmt = stmt.where(
                     TrendPost.published_at >= utcnow() - timedelta(hours=period_hours)
                 )
+            if min_relevance is not None:
+                stmt = stmt.where(TrendPost.relevance_score >= min_relevance)
             if topic and topic != "all":
                 stmt = stmt.where(TrendPost.topic == topic)
             if source and source != "all":
