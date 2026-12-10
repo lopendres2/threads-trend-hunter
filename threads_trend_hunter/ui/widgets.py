@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import traceback
+import logging
 from typing import Callable
 
 from PySide6.QtCore import QDate, QObject, QRectF, Qt, QThreadPool, QRunnable, Signal, Slot
@@ -21,6 +21,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..utils import format_count
+from ..integrations.threads_api import (
+    ThreadsAPIError,
+    describe_api_error,
+    redact_secrets,
+)
+
+log = logging.getLogger("threads_trend_hunter.ui.worker")
 
 ACCENT = QColor("#e07a5f")
 SAGE = QColor("#81b29a")
@@ -56,8 +63,20 @@ class Worker(QRunnable):
         try:
             result = self.fn(*self.args, **self.kwargs)
         except Exception as exc:  # noqa: BLE001
-            detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
-            self.signals.error.emit(detail)
+            # API-3: the UI never sees a traceback or an unredacted message.
+            # Full diagnostics stay in the log, but even there tokens are
+            # masked before they can reach app.log.
+            safe = redact_secrets(
+                describe_api_error(exc)
+                if isinstance(exc, ThreadsAPIError)
+                else (str(exc) or type(exc).__name__)
+            )
+            log.error(
+                "Фоновая задача завершилась с ошибкой (%s): %s",
+                type(exc).__name__,
+                safe,
+            )
+            self.signals.error.emit(safe)
         else:
             self.signals.result.emit(result)
         finally:

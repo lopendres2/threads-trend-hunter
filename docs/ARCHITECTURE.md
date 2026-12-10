@@ -276,8 +276,16 @@ publish_publication()
 
 ## 9. Ошибки, логи, бэкапы
 
-- `ThreadsAPIError` содержит status/error code/payload и `permission_hint`
-  (права, rate limit, токен).
+- `ThreadsAPIError` содержит status/error code/payload, число попыток,
+  `retry_after`, разобранные заголовки лимитов и `permission_hint`
+  (права, rate limit, токен, временная недоступность).
+- GET/HEAD повторяются с bounded exponential backoff при 429/5xx и сетевых
+  ошибках; постоянные 4xx не повторяются. POST с побочными эффектами не
+  повторяется вслепую: неопределённый результат — `ThreadsAPIUncertainError`.
+- `describe_api_error()` — единая безопасная формулировка для UI; сервисы
+  пишут её в `last_error`/`SyncRun`, `Worker` не показывает traceback.
+- 429 сохраняется в `app_settings`, и планировщик пропускает реальные вызовы
+  до конца окна (без миграции схемы).
 - Сервисы логируют ошибки и пробрасывают их в UI; `Worker` показывает toast.
 - Лог: `logs/app.log`, 2 МБ × 5, плюс буфер 400 строк для Settings.
 - Бэкап: SQLite native backup API; файлы

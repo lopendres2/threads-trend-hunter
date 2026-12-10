@@ -12,10 +12,15 @@ from sqlalchemy.orm import selectinload
 
 from ..db import Database
 from ..integrations.demo import demo_trend_items
-from ..integrations.threads_api import ThreadsAPI, ThreadsAPIError
+from ..integrations.threads_api import (
+    ThreadsAPI,
+    ThreadsAPIError,
+    describe_api_error,
+)
 from ..models import SyncRun, TrendPost, TrendSnapshot
 from ..utils import age_hours, parse_datetime, utcnow
 from .ai import AIService
+from .rate_limits import note_rate_limit
 from .scoring import (
     ENGAGEMENT_WEIGHTS,
     TOPIC_LABELS,
@@ -91,10 +96,19 @@ class TrendService:
                             raw_items.append(row)
                         log.info("Keyword «%s»: %d постов", keyword, len(items))
                     except ThreadsAPIError as exc:
-                        hint = exc.permission_hint
-                        message = f"{keyword}: {exc}. {hint}".strip()
+                        note_rate_limit(self.settings, exc)
+                        message = f"{keyword}: {describe_api_error(exc)}"
                         errors.append(message)
-                        log.warning("Ошибка сбора по «%s»: %s", keyword, exc)
+                        log.warning(
+                            "Ошибка сбора по «%s» (попыток: %d): %s",
+                            keyword,
+                            exc.attempts,
+                            exc,
+                        )
+                        if exc.is_rate_limited:
+                            # Meta applies the limit to the whole app; further
+                            # keywords in this cycle would only extend the pause.
+                            break
                 message = (
                     f"Собрано через официальный Threads API: {len(raw_items)} результатов."
                 )
@@ -118,7 +132,11 @@ class TrendService:
                 errors=errors,
             )
         except Exception as exc:
-            self._finish_run(run_id, "error", len(raw_items), 0, 0, str(exc))
+            if isinstance(exc, ThreadsAPIError):
+                note_rate_limit(self.settings, exc)
+            self._finish_run(
+                run_id, "error", len(raw_items), 0, 0, describe_api_error(exc)
+            )
             raise
 
     def _upsert(self, items: list[dict[str, Any]]) -> tuple[int, int]:

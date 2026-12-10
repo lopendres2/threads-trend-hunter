@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+import threading
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -11,14 +12,26 @@ from sqlalchemy import func, select
 from ..config import SecretStore
 from ..db import Database
 from ..integrations.demo import DEMO_PROFILE, demo_own_posts
-from ..integrations.threads_api import ThreadsAPI, ThreadsAPIError, expiration_from_payload
+from ..integrations.threads_api import (
+    ThreadsAPI,
+    ThreadsAPIError,
+    describe_api_error,
+    expiration_from_payload,
+    redact_secrets,
+)
 from ..models import Account, AccountAnalysis, OwnPost, SyncRun
-from ..utils import parse_datetime, utcnow
+from ..utils import as_utc, parse_datetime, utcnow
 from .ai import AIService
+from .rate_limits import note_rate_limit
 from .scoring import classify_format, classify_topic
 from .settings import SettingsService
 
 log = logging.getLogger("threads_trend_hunter.accounts")
+
+# Refresh a long-lived token once less than this much lifetime remains.  The
+# scheduler runs every 24 hours, so one daily check always lands inside the
+# window before an expiring token is used.
+TOKEN_REFRESH_MARGIN_HOURS = 24
 
 
 class AccountService:
@@ -27,6 +40,7 @@ class AccountService:
         self.settings = settings
         self.secrets = secrets
         self.last_secret_warning = ""
+        self._refresh_lock = threading.Lock()
 
     # ------------------------------------------------------------------ read
     def active_account(self) -> Account | None:
@@ -44,16 +58,127 @@ class AccountService:
                 .order_by(Account.updated_at.desc())
             )
 
-    def has_api_access(self) -> bool:
+    def has_token(self) -> bool:
+        """True when an access token is available, regardless of its expiry."""
         return bool(self.secrets.get("threads_access_token"))
+
+    def _active_real_account(self) -> Account | None:
+        """Active real account (the one the single stored token belongs to)."""
+        with self.db.session() as session:
+            account = session.scalar(
+                select(Account)
+                .where(
+                    Account.is_active.is_(True),
+                    Account.threads_user_id != DEMO_PROFILE["id"],
+                )
+                .order_by(Account.updated_at.desc())
+            )
+            if account is not None:
+                session.expunge(account)
+            return account
+
+    def token_expiry(self, account: Account | None = None) -> datetime | None:
+        """Effective token expiry, with ``Account`` as the primary source.
+
+        The legacy ``threads_token_expires_at`` setting is only a read
+        fallback for accounts connected before Stage 6.5.  Whenever a new
+        expiry is known it is written to ``Account.token_expires_at`` and the
+        setting is kept as a mirror for older builds.
+        """
+        candidate = account if account is not None else self._active_real_account()
+        if candidate is not None and candidate.token_expires_at:
+            return as_utc(candidate.token_expires_at)
+        return parse_datetime(self.settings.get("threads_token_expires_at"))
+
+    def token_is_expired(
+        self, *, now: datetime | None = None, account: Account | None = None
+    ) -> bool:
+        expiry = self.token_expiry(account)
+        if expiry is None:
+            return False
+        return expiry <= as_utc(now or utcnow())
+
+    def has_api_access(self) -> bool:
+        """Token exists and is not known to be expired."""
+        return self.has_token() and not self.token_is_expired()
+
+    def needs_token_refresh(
+        self,
+        *,
+        margin_hours: int = TOKEN_REFRESH_MARGIN_HOURS,
+        now: datetime | None = None,
+    ) -> bool:
+        """True when the token expires soon, has expired or has no known expiry."""
+        if not self.has_token():
+            return False
+        expiry = self.token_expiry()
+        if expiry is None:
+            # Unknown lifetime: keep the token alive on the daily schedule.
+            return True
+        reference = as_utc(now or utcnow())
+        return expiry <= reference + timedelta(hours=max(0, margin_hours))
+
+    def resolve_publication_account(
+        self, account_id: int | None, *, real: bool
+    ) -> Account:
+        """Return the account a publication is bound to, or fail closed.
+
+        The application stores a single Threads access token, so it can only
+        publish as the account that token belongs to.  A publication is allowed
+        only when it is bound to that account: a missing binding, a deleted
+        account, a disconnected account or a different active account all block
+        sending.  There is deliberately no fallback to ``active_account()``.
+        """
+        if account_id is None:
+            raise ThreadsAPIError(
+                "Публикация не привязана к аккаунту Threads. Отправка запрещена."
+            )
+        with self.db.session() as session:
+            account = session.get(Account, account_id)
+            if account is None:
+                raise ThreadsAPIError(
+                    "Аккаунт публикации больше не существует. Отправка запрещена."
+                )
+            if real:
+                if not account.is_active:
+                    raise ThreadsAPIError(
+                        "Аккаунт публикации отключён. Отправка запрещена."
+                    )
+                if not self.has_token():
+                    raise ThreadsAPIError(
+                        "Threads не подключён. Отправка запрещена."
+                    )
+                if self.token_is_expired():
+                    raise ThreadsAPIError(
+                        "Срок действия токена Threads истёк. "
+                        "Обновите токен в настройках; отправка запрещена."
+                    )
+                active = self.active_account()
+                if active is None or active.id != account.id:
+                    raise ThreadsAPIError(
+                        "Публикация привязана к другому аккаунту Threads. "
+                        "Отправка запрещена, чтобы не опубликовать пост от чужого имени."
+                    )
+            session.expunge(account)
+            return account
 
     def api(self) -> ThreadsAPI:
         token = self.secrets.get("threads_access_token")
         if not token:
             raise ThreadsAPIError("Токен Threads не задан. Подключите аккаунт в настройках.")
+        if self.token_is_expired():
+            raise ThreadsAPIError(
+                "Срок действия токена Threads истёк. Обновите токен в настройках."
+            )
         account = self.active_account()
         user_id = account.threads_user_id if account else "me"
         return ThreadsAPI(token, user_id or "me")
+
+    def _safe_error(self, exc: BaseException | str, *, token: str | None = None) -> str:
+        """Return an actionable error string with the token redacted."""
+        if token is None:
+            token = self.secrets.get("threads_access_token") or ""
+        return redact_secrets(describe_api_error(exc), token)
 
     def latest_analysis(self, account_id: int | None = None) -> AccountAnalysis | None:
         with self.db.session() as session:
@@ -114,10 +239,13 @@ class AccountService:
         account.updated_at = now
 
     # -------------------------------------------------------------- connect
-    def connect_with_token(self, token: str) -> Account:
+    def connect_with_token(
+        self, token: str, *, expires_at: datetime | None = None
+    ) -> Account:
         token = (token or "").strip()
         if not token:
             raise ThreadsAPIError("Вставьте access token Threads.")
+        expires = as_utc(expires_at)
         api = ThreadsAPI(token, "me")
         profile = api.get_me()
         followers = None
@@ -126,10 +254,11 @@ class AccountService:
             values = ThreadsAPI.parse_insights(insights)
             followers = values.get("followers_count")
         except ThreadsAPIError as exc:
-            log.info("Не удалось получить followers_count: %s", exc)
+            log.info("Не удалось получить followers_count: %s", self._safe_error(exc, token=token))
         user_id = str(profile.get("id") or "")
         if not user_id:
             raise ThreadsAPIError("Meta не вернула id пользователя.")
+        same_account = str(self.settings.get("threads_user_id") or "") == user_id
         with self.db.session() as session:
             account = session.scalar(
                 select(Account).where(Account.threads_user_id == user_id)
@@ -144,8 +273,27 @@ class AccountService:
             account.is_verified = bool(profile.get("is_verified"))
             if followers is not None:
                 account.followers_count = followers
+            # TOKEN-2: Account.token_expires_at is the primary source.  An
+            # unknown expiry from a manual token must never erase a known one;
+            # the legacy setting is adopted only for the same account.
+            if expires is not None:
+                account.token_expires_at = expires
+            elif account.token_expires_at is None and same_account:
+                legacy_expiry = parse_datetime(
+                    self.settings.get("threads_token_expires_at")
+                )
+                if legacy_expiry is not None:
+                    account.token_expires_at = legacy_expiry
             account.is_active = True
             account.updated_at = utcnow()
+            # OAUTH-3: exactly one real account may be active, because the app
+            # keeps a single Threads access token.  The demo account is never
+            # touched: it is virtual and is used only in demo mode.
+            for other in session.scalars(
+                select(Account).where(Account.threads_user_id != user_id)
+            ).all():
+                if other.threads_user_id != DEMO_PROFILE["id"]:
+                    other.is_active = False
         self.last_secret_warning = ""
         try:
             self.secrets.set("threads_access_token", token)
@@ -155,32 +303,102 @@ class AccountService:
             self.last_secret_warning = str(exc) or (
                 "Токен сохранён только до закрытия приложения."
             )
-            log.warning("Токен сохранён только в памяти: %s", exc)
+            log.warning("Токен сохранён только в памяти: %s", self._safe_error(exc, token=token))
         self.settings.set_many(
             {
                 "demo_mode": False,
                 "threads_user_id": user_id,
                 "threads_username": account.username,
+                "threads_token_expires_at": (
+                    account.token_expires_at.isoformat()
+                    if account.token_expires_at
+                    else ""
+                ),
                 "onboarding_done": True,
             }
         )
         log.info("Подключён аккаунт @%s", account.username)
         return account
 
-    def refresh_token(self) -> dict[str, Any]:
-        token = self.secrets.get("threads_access_token")
-        if not token:
-            raise ThreadsAPIError("Токен Threads не задан.")
-        payload = ThreadsAPI.refresh_long_lived(token)
-        new_token = str(payload["access_token"])
-        self.secrets.set("threads_access_token", new_token)
-        expires = expiration_from_payload(payload)
-        if expires:
-            self.settings.set("threads_token_expires_at", expires.isoformat())
-        log.info("Долгоживущий токен Threads обновлён")
-        return payload
+    def refresh_token(
+        self,
+        *,
+        force: bool = False,
+        margin_hours: int = TOKEN_REFRESH_MARGIN_HOURS,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Refresh the long-lived token at most once, and only when due.
+
+        ``force=True`` is used by the manual button.  The scheduler calls with
+        the default so a token with plenty of lifetime left is left untouched.
+        A failed refresh never changes the active account or the stored token.
+        """
+        if not self._refresh_lock.acquire(blocking=False):
+            raise ThreadsAPIError("Обновление токена уже выполняется.")
+        try:
+            token = self.secrets.get("threads_access_token")
+            if not token:
+                raise ThreadsAPIError("Токен Threads не задан.")
+            if not force and not self.needs_token_refresh(
+                margin_hours=margin_hours, now=now
+            ):
+                log.info("Обновление токена не требуется: срок действия ещё не близок")
+                return {}
+            payload = ThreadsAPI.refresh_long_lived(token)
+            new_token = str(payload.get("access_token") or "").strip()
+            if not new_token:
+                raise ThreadsAPIError("Meta не вернула новый access token.")
+            expires = expiration_from_payload(payload)
+            self.last_secret_warning = ""
+            try:
+                self.secrets.set("threads_access_token", new_token)
+            except Exception as exc:  # noqa: BLE001
+                # SecretStore still keeps the new token in memory.
+                self.last_secret_warning = str(exc) or (
+                    "Обновлённый токен сохранён только до закрытия приложения."
+                )
+                log.warning(
+                    "Обновлённый токен сохранён только в памяти: %s",
+                    self._safe_error(exc, token=new_token),
+                )
+            effective: datetime | None = None
+            with self.db.session() as session:
+                account = session.scalar(
+                    select(Account)
+                    .where(
+                        Account.is_active.is_(True),
+                        Account.threads_user_id != DEMO_PROFILE["id"],
+                    )
+                    .order_by(Account.updated_at.desc())
+                )
+                if account is None:
+                    expected = str(self.settings.get("threads_user_id") or "")
+                    if expected:
+                        account = session.scalar(
+                            select(Account).where(
+                                Account.threads_user_id == expected
+                            )
+                        )
+                if account is not None:
+                    if expires is not None:
+                        account.token_expires_at = expires
+                    account.updated_at = utcnow()
+                    effective = as_utc(account.token_expires_at)
+                elif expires is not None:
+                    effective = as_utc(expires)
+            if effective is not None:
+                self.settings.set(
+                    "threads_token_expires_at", effective.isoformat()
+                )
+            # If expires_in is absent and no known expiry exists, the setting is
+            # intentionally left untouched instead of being cleared.
+            log.info("Долгоживущий токен Threads обновлён")
+            return payload
+        finally:
+            self._refresh_lock.release()
 
     def disconnect(self) -> None:
+        # ENV is never touched here: it belongs to the user's shell, not the app.
         self.secrets.delete("threads_access_token")
         with self.db.session() as session:
             accounts = session.scalars(
@@ -188,7 +406,10 @@ class AccountService:
             ).all()
             for account in accounts:
                 account.is_active = False
-        self.settings.set("demo_mode", True)
+                account.token_expires_at = None
+        self.settings.set_many(
+            {"demo_mode": True, "threads_token_expires_at": ""}
+        )
         self.ensure_demo_account()
         log.info("Аккаунт Threads отключён")
 
@@ -206,7 +427,11 @@ class AccountService:
             )
             followers = values.get("followers_count")
         except ThreadsAPIError as exc:
-            log.info("Профильные insights недоступны: %s", exc)
+            note_rate_limit(self.settings, exc)
+            log.info("Профильные insights недоступны: %s", self._safe_error(exc))
+        same_account = str(self.settings.get("threads_user_id") or "") == str(
+            profile.get("id") or ""
+        )
         with self.db.session() as session:
             user_id = str(profile.get("id"))
             account = session.scalar(
@@ -224,10 +449,21 @@ class AccountService:
                 account.followers_count = followers
             account.is_active = True
             account.updated_at = utcnow()
+        if account.token_expires_at:
+            expiry_setting = account.token_expires_at.isoformat()
+        elif same_account:
+            # Keep a legacy known expiry for this same account; never copy it
+            # to a different account that happens to own the current token.
+            expiry_setting = str(
+                self.settings.get("threads_token_expires_at") or ""
+            )
+        else:
+            expiry_setting = ""
         self.settings.set_many(
             {
                 "threads_user_id": user_id,
                 "threads_username": account.username,
+                "threads_token_expires_at": expiry_setting,
                 "last_account_sync": utcnow().isoformat(),
             }
         )
@@ -247,6 +483,7 @@ class AccountService:
         api = self.api()
         run_id = self._start_run("own_posts")
         fetched = inserted = updated = 0
+        insights_paused = False
         try:
             account = self.active_account()
             if account is None:
@@ -286,7 +523,7 @@ class AccountService:
                         inserted += 1
                     else:
                         updated += 1
-                    if with_insights and index < 30:
+                    if with_insights and index < 30 and not insights_paused:
                         try:
                             values = ThreadsAPI.parse_insights(api.media_insights(external_id))
                             post.views = values.get("views", post.views)
@@ -296,13 +533,26 @@ class AccountService:
                             post.quotes = values.get("quotes", post.quotes)
                             post.shares = values.get("shares", post.shares)
                         except ThreadsAPIError as exc:
-                            log.info("Insights для %s недоступны: %s", external_id, exc)
+                            note_rate_limit(self.settings, exc)
+                            log.info(
+                                "Insights для %s недоступны: %s",
+                                external_id,
+                                self._safe_error(exc),
+                            )
+                            if exc.is_rate_limited:
+                                # Stop enriching this batch; the remaining
+                                # posts are still stored without metrics.
+                                insights_paused = True
                 db_account.updated_at = utcnow()
             self.settings.set("last_account_sync", utcnow().isoformat())
             self._finish_run(run_id, "ok", fetched, inserted, updated, "")
             return {"fetched": fetched, "inserted": inserted, "updated": updated}
         except Exception as exc:
-            self._finish_run(run_id, "error", fetched, inserted, updated, str(exc))
+            if isinstance(exc, ThreadsAPIError):
+                note_rate_limit(self.settings, exc)
+            self._finish_run(
+                run_id, "error", fetched, inserted, updated, self._safe_error(exc)
+            )
             raise
 
     # -------------------------------------------------------------- analysis

@@ -17,9 +17,15 @@ from sqlalchemy import func, select
 
 from ..db import Database
 from ..integrations.demo import demo_publish
-from ..integrations.threads_api import ThreadsAPI, ThreadsAPIError
-from ..models import GeneratedPost, OwnPost, Publication, TrendPost
+from ..integrations.threads_api import (
+    ThreadsAPI,
+    ThreadsAPIError,
+    describe_api_error,
+    redact_secrets,
+)
+from ..models import Account, GeneratedPost, OwnPost, Publication, TrendPost
 from ..utils import as_utc, parse_datetime, utcnow
+from .rate_limits import note_rate_limit, rate_limit_remaining
 from .scoring import classify_format, classify_topic
 from .settings import SettingsService
 
@@ -50,6 +56,12 @@ class PublishingService:
         self.settings = settings
         self.accounts = accounts
         self._lock = threading.Lock()
+
+    def _safe_error(self, exc: BaseException | str) -> str:
+        """Return an actionable error string with the Threads token redacted."""
+        secrets = getattr(self.accounts, "secrets", None)
+        token = secrets.get("threads_access_token") if secrets is not None else ""
+        return redact_secrets(describe_api_error(exc), token or "")
 
     # --------------------------------------------------------------- create
     def schedule(
@@ -129,13 +141,24 @@ class PublishingService:
                     post = session.get(GeneratedPost, publication.generated_post_id)
                     if post is not None and post.status == "rejected":
                         raise ValueError("Отклонённый пост нельзя опубликовать.")
+                text = publication.text
+                source = publication.source
+                account_id = publication.account_id
+                demo_mode = self.settings.get_bool("demo_mode", True)
+                allow_demo_publish = self.settings.get_bool("allow_demo_publish", True)
+                # API-4: after Meta answered 429 the scheduler pauses real API
+                # calls.  A manual attempt must not bypass that window; the
+                # publication stays queued instead of being marked failed.
+                if not demo_mode and source != "demo":
+                    remaining = rate_limit_remaining(self.settings)
+                    if remaining > 0:
+                        raise ThreadsAPIError(
+                            "Threads API на паузе после превышения лимита. "
+                            f"Повторите примерно через {int(remaining) + 1} с."
+                        )
                 publication.status = "publishing"
                 publication.attempts = (publication.attempts or 0) + 1
                 publication.last_error = ""
-                text = publication.text
-                source = publication.source
-                demo_mode = self.settings.get_bool("demo_mode", True)
-                allow_demo_publish = self.settings.get_bool("allow_demo_publish", True)
             try:
                 expected_source = "demo" if demo_mode else "threads_api"
                 if source != expected_source:
@@ -144,6 +167,9 @@ class PublishingService:
                         "Перенесите публикацию, чтобы применить текущий режим."
                     )
                 if demo_mode:
+                    # Even a simulated publication must stay bound to a real
+                    # account row: a deleted account must not silently publish.
+                    self.accounts.resolve_publication_account(account_id, real=False)
                     if not allow_demo_publish:
                         raise ThreadsAPIError(
                             "Демо-публикация отключена в настройках. Подключите Threads API."
@@ -158,7 +184,22 @@ class PublishingService:
                     )
                     log.info("ДЕМО: публикация %s имитирована", publication_id)
                 else:
+                    # API-1: publish only as the account stored in the
+                    # publication.  Missing/deleted/disconnected/mismatched
+                    # accounts fail closed; never fall back to active_account().
+                    account = self.accounts.resolve_publication_account(
+                        account_id, real=True
+                    )
                     api = self.accounts.api()
+                    api_user_id = getattr(api, "user_id", None)
+                    if api_user_id and api_user_id not in {
+                        "me",
+                        account.threads_user_id,
+                    }:
+                        raise ThreadsAPIError(
+                            "Аккаунт Threads изменился во время публикации. "
+                            "Отправка запрещена."
+                        )
                     result = api.publish_text(text)
                     self._mark_published(
                         publication_id,
@@ -170,16 +211,19 @@ class PublishingService:
                     log.info("Пост опубликован в Threads: %s", result.media_id)
                 return self.get(publication_id)  # type: ignore[return-value]
             except Exception as exc:
+                if isinstance(exc, ThreadsAPIError):
+                    note_rate_limit(self.settings, exc)
+                safe_error = self._safe_error(exc)
                 with self.db.session() as session:
                     publication = session.get(Publication, publication_id)
                     if publication:
                         publication.status = "failed"
-                        publication.last_error = str(exc)[:2000]
+                        publication.last_error = safe_error[:2000]
                         if publication.generated_post_id:
                             post = session.get(GeneratedPost, publication.generated_post_id)
                             if post:
                                 post.status = "failed"
-                log.error("Публикация %s не удалась: %s", publication_id, exc)
+                log.error("Публикация %s не удалась: %s", publication_id, safe_error)
                 raise
 
     def _mark_published(
@@ -209,9 +253,16 @@ class PublishingService:
                 post.status = "published"
                 post.updated_at = utcnow()
             # Insert a lightweight own post now; metrics arrive on the next
-            # official insights sync.
-            account = self.accounts.active_account()
-            if account:
+            # official insights sync.  Bind it to the account that owned the
+            # publication.  Never fall back to whichever account happens to be
+            # active now: the user may have switched accounts, and a deleted
+            # source account must not inherit another account's analytics.
+            account = (
+                session.get(Account, publication.account_id)
+                if publication.account_id is not None
+                else None
+            )
+            if account is not None:
                 own = session.scalar(
                     select(OwnPost).where(
                         OwnPost.account_id == account.id,
@@ -271,6 +322,15 @@ class PublishingService:
         if awaiting:
             log.info("Ожидают ручного подтверждения: %d", awaiting)
 
+        if not self.settings.get_bool("demo_mode", True):
+            remaining = rate_limit_remaining(self.settings)
+            if remaining > 0:
+                log.info(
+                    "Публикации приостановлены: лимит Threads API, осталось %.0f с",
+                    remaining,
+                )
+                return {"awaiting": awaiting, "published": published, "failed": failed}
+
         if not self.settings.get_bool("auto_publish_enabled", False):
             return {"awaiting": awaiting, "published": published, "failed": failed}
 
@@ -323,6 +383,10 @@ class PublishingService:
                 raise ValueError("Опубликованный пост нельзя перенести.")
             if publication.status == "publishing":
                 raise ValueError("Публикация выполняется.")
+            if publication.generated_post_id:
+                post = session.get(GeneratedPost, publication.generated_post_id)
+                if post is not None and post.status == "rejected":
+                    raise ValueError("Отклонённый пост нельзя перенести.")
             publication.status = "scheduled"
             publication.scheduled_at = scheduled_at
             publication.source = (

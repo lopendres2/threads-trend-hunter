@@ -25,10 +25,13 @@ from PySide6.QtWidgets import (
 from ..integrations.oauth import (
     DEFAULT_SCOPES,
     LocalOAuthServer,
+    OAuthCallback,
+    OAuthCancelled,
+    OAuthError,
+    OAuthStateGuard,
     parse_callback_url,
-    validate_state,
 )
-from ..integrations.threads_api import ThreadsAPI, expiration_from_payload
+from ..integrations.threads_api import ThreadsAPI, expiration_from_payload, redact_secrets
 from ..utils import as_utc, local_str, utcnow
 from .widgets import Badge, Worker
 
@@ -185,7 +188,11 @@ class OAuthDialog(QDialog):
         self.context = context
         self._server: LocalOAuthServer | None = None
         self._worker: Worker | None = None
-        self._expected_state = ""
+        self._states = OAuthStateGuard()
+        self._torn_down = False
+        # If the dialog is destroyed without close()/reject(), silence the
+        # worker before the C++ object disappears.
+        self.destroyed.connect(lambda *_: self._teardown())
         self.setWindowTitle("Подключение Threads через Meta")
         self.setMinimumWidth(620)
         layout = QVBoxLayout(self)
@@ -228,8 +235,8 @@ class OAuthDialog(QDialog):
         self.start_button.setObjectName("primary")
         self.start_button.clicked.connect(self._start_browser)
         row.addWidget(self.start_button)
-        self.manual_button = QPushButton("Обменять код вручную…")
-        self.manual_button.clicked.connect(self._manual_exchange)
+        self.manual_button = QPushButton("Ссылка для ручного входа")
+        self.manual_button.clicked.connect(self._prepare_manual_authorize)
         row.addWidget(self.manual_button)
         row.addStretch()
         layout.addLayout(row)
@@ -238,6 +245,13 @@ class OAuthDialog(QDialog):
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+
+        self.manual_authorize_url = QLineEdit()
+        self.manual_authorize_url.setReadOnly(True)
+        self.manual_authorize_url.setPlaceholderText(
+            "Ссылка авторизации для ручного режима появится здесь"
+        )
+        layout.addWidget(self.manual_authorize_url)
 
         self.manual_uri = QLineEdit()
         self.manual_uri.setPlaceholderText("Если браузер не вернулся: вставьте URL перенаправления сюда")
@@ -253,6 +267,66 @@ class OAuthDialog(QDialog):
         footer.rejected.connect(self.reject)
         layout.addWidget(footer)
 
+    # --------------------------------------------------------- worker lifecycle
+    @staticmethod
+    def _disconnect_worker(worker: Worker) -> None:
+        for signal in (
+            worker.signals.result,
+            worker.signals.error,
+            worker.signals.done,
+        ):
+            try:
+                signal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+
+    def _stop_server(self) -> None:
+        server = self._server
+        self._server = None
+        if server is not None:
+            # Sets the cancel event (releasing the waiting worker) and closes
+            # the localhost listener without joining the worker on the UI thread.
+            server.cancel()
+
+    def _cancel_worker(self) -> None:
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            # Disconnect first: a callback that is already in flight must not
+            # touch this dialog after it has been closed or destroyed.
+            self._disconnect_worker(worker)
+        self._stop_server()
+
+    def _teardown(self) -> None:
+        self._torn_down = True
+        self._cancel_worker()
+
+    def _reset_flow(self) -> None:
+        """Abandon any previous attempt and invalidate its state/callback."""
+        self._cancel_worker()
+        self._states.reset()
+
+    def _start_worker(self, fn, *args) -> None:
+        worker = Worker(fn, *args)
+        self._worker = worker
+        worker.signals.result.connect(self._success)
+        worker.signals.error.connect(self._error)
+        worker.signals.done.connect(self._worker_finished)
+        self._set_buttons_busy(True)
+        QThreadPool.globalInstance().start(worker)
+
+    def _set_buttons_busy(self, busy: bool) -> None:
+        self.start_button.setEnabled(not busy)
+        self.manual_button.setEnabled(not busy)
+        self.manual_exchange_button.setEnabled(not busy)
+
+    def _worker_finished(self) -> None:
+        self._worker = None
+        self._stop_server()
+        if self._torn_down:
+            return
+        self._set_buttons_busy(False)
+
     # ------------------------------------------------------------------ oauth
     def _credentials(self) -> tuple[str, str] | None:
         client_id = self.client_id.text().strip()
@@ -267,11 +341,43 @@ class OAuthDialog(QDialog):
             pass
         return client_id, secret
 
+    def _prepare_manual_authorize(self) -> str | None:
+        """Create a fresh state and authorize URL without starting a listener."""
+        credentials = self._credentials()
+        if not credentials:
+            return None
+        client_id, _secret = credentials
+        redirect_uri = self.redirect_uri.text().strip()
+        if not redirect_uri:
+            QMessageBox.warning(
+                self, "Нужен redirect URI", "Укажите redirect URI из настроек приложения Meta."
+            )
+            return None
+        self._reset_flow()
+        state = self._states.issue()
+        url = ThreadsAPI.build_authorize_url(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            scopes=DEFAULT_SCOPES,
+            state=state,
+        )
+        self.manual_authorize_url.setText(url)
+        self.manual_authorize_url.setCursorPosition(0)
+        self.status.setObjectName("muted")
+        self.status.setText(
+            "Ссылка готова. Откройте её в браузере, войдите и вставьте полный "
+            "URL перенаправления в поле ниже."
+        )
+        self.manual_uri.setFocus()
+        return url
+
     def _start_browser(self) -> None:
+        if self._torn_down:
+            return
         credentials = self._credentials()
         if not credentials:
             return
-        client_id, _secret = credentials
+        client_id, secret = credentials
         redirect_uri = self.redirect_uri.text().strip()
         if redirect_uri.rstrip("/") != "http://127.0.0.1:8765/callback":
             QMessageBox.warning(
@@ -279,92 +385,92 @@ class OAuthDialog(QDialog):
                 "Нестандартный redirect URI",
                 "Встроенный локальный сервер умеет принимать только "
                 "http://127.0.0.1:8765/callback. Для другого URI используйте "
-                "обмен кода вручную.",
+                "ссылку и обмен кода вручную.",
             )
             return
-        self._server = LocalOAuthServer()
+        self._reset_flow()
+        state = self._states.issue()
+        server = LocalOAuthServer(state=state)
         try:
-            self._server.start()
+            server.start()
         except OSError as exc:
+            self._states.reset()
             QMessageBox.warning(
                 self,
                 "Порт занят",
                 f"Не удалось запустить локальный обработчик: {exc}. "
-                "Закройте приложение, использующее порт 8765, или обменяйте код вручную.",
+                "Закройте приложение, использующее порт 8765, или используйте "
+                "ручную авторизацию.",
             )
             return
-        self._expected_state = self._server.state
-        url = self._server.authorize_url(client_id)
+        self._server = server
+        url = server.authorize_url(client_id)
+        self.status.setObjectName("muted")
         self.status.setText("Браузер открыт. Завершите вход в Threads и разрешите доступ.")
-        self.start_button.setEnabled(False)
         QDesktopServices.openUrl(QUrl(url))
-        self._worker = Worker(self._wait_and_exchange, client_id, _secret, redirect_uri)
-        self._worker.signals.result.connect(self._success)
-        self._worker.signals.error.connect(self._error)
-        self._worker.signals.done.connect(self._cleanup_server)
-        QThreadPool.globalInstance().start(self._worker)
+        self._start_worker(self._wait_and_exchange, client_id, secret, redirect_uri)
 
     def _wait_and_exchange(self, client_id: str, secret: str, redirect_uri: str) -> str:
-        assert self._server is not None
-        callback = self._server.wait(timeout=180)
-        if callback.error:
-            raise RuntimeError(callback.error_description or callback.error)
-        validate_state(callback, self._expected_state)
-        if not callback.code:
-            raise RuntimeError("Meta не вернула код авторизации.")
-        return self._exchange(callback.code, client_id, secret, redirect_uri)
+        server = self._server
+        if server is None:
+            raise OAuthCancelled("Ожидание входа отменено.")
+        # LocalOAuthServer.wait() polls its cancel event, so closing the dialog
+        # releases this worker promptly instead of blocking until the timeout.
+        callback = server.wait()
+        code = self._consume_callback(callback)
+        return self._exchange(code, client_id, secret, redirect_uri)
+
+    def _consume_callback(self, callback: OAuthCallback) -> str:
+        try:
+            return self._states.consume(callback)
+        except RuntimeError as exc:
+            raise OAuthError(redact_secrets(str(exc))) from None
 
     def _exchange(self, code: str, client_id: str, secret: str, redirect_uri: str) -> str:
         short = ThreadsAPI.exchange_code(code, client_id, secret, redirect_uri)
         long = ThreadsAPI.exchange_long_lived(short["access_token"], secret)
         token = str(long.get("access_token") or short.get("access_token"))
-        expires = expiration_from_payload(long)
-        self.context.accounts.connect_with_token(token)
-        if expires:
-            self.context.settings.set("threads_token_expires_at", expires.isoformat())
+        expires = expiration_from_payload(long) or expiration_from_payload(short)
+        # TOKEN-2: connect_with_token owns the single expiry write
+        # (Account.token_expires_at) and mirrors it to legacy settings.
+        self.context.accounts.connect_with_token(token, expires_at=expires)
         return token
 
     def _exchange_manual_uri(self) -> None:
+        if self._torn_down:
+            return
+        if self._worker is not None:
+            QMessageBox.information(
+                self,
+                "Подождите",
+                "Дождитесь завершения текущей попытки входа.",
+            )
+            return
         credentials = self._credentials()
         if not credentials:
             return
-        callback = parse_callback_url(self.manual_uri.text().strip())
-        if not callback.code:
+        raw = self.manual_uri.text().strip()
+        if not raw:
             QMessageBox.warning(
-                self, "Нет кода", "Вставьте полный URL, на который Meta перенаправила браузер."
+                self, "Нет URL", "Вставьте полный URL, на который Meta перенаправила браузер."
             )
             return
-        if not self._expected_state:
-            QMessageBox.warning(
-                self,
-                "Нет state",
-                "Сначала нажмите «Открыть окно Meta», чтобы приложение создало "
-                "защитный state, затем вставьте URL перенаправления.",
-            )
-            return
+        callback = parse_callback_url(raw)
         try:
-            validate_state(callback, self._expected_state)
-        except RuntimeError as exc:
-            QMessageBox.warning(self, "Проверка state", str(exc))
+            # State is consumed and the code is claimed only once: a replayed
+            # URL cannot trigger a second token exchange.
+            code = self._consume_callback(callback)
+        except OAuthError as exc:
+            QMessageBox.warning(self, "Проверка callback", str(exc))
             return
         client_id, secret = credentials
         redirect_uri = self.redirect_uri.text().strip()
-        self.manual_exchange_button.setEnabled(False)
-        self._worker = Worker(self._exchange, callback.code, client_id, secret, redirect_uri)
-        self._worker.signals.result.connect(self._success)
-        self._worker.signals.error.connect(self._error)
-        self._worker.signals.done.connect(
-            lambda: self.manual_exchange_button.setEnabled(True)
-        )
-        QThreadPool.globalInstance().start(self._worker)
-
-    def _manual_exchange(self) -> None:
-        self.manual_uri.setFocus()
-        self.status.setText(
-            "Откройте окно Meta, войдите и скопируйте URL, на который вас перенаправит браузер."
-        )
+        self.manual_uri.clear()
+        self._start_worker(self._exchange, code, client_id, secret, redirect_uri)
 
     def _success(self, _token: str) -> None:
+        if self._torn_down:
+            return
         warning = self.context.accounts.last_secret_warning
         if warning:
             self.status.setText(warning)
@@ -376,16 +482,19 @@ class OAuthDialog(QDialog):
         self.accept()
 
     def _error(self, message: str) -> None:
-        self.start_button.setEnabled(True)
+        if self._torn_down:
+            return
+        self._stop_server()
+        message = redact_secrets(message)
         self.status.setText(message)
         self.status.setObjectName("danger")
         QMessageBox.warning(self, "Не удалось подключить Threads", message)
 
-    def _cleanup_server(self) -> None:
-        if self._server:
-            self._server.stop()
-            self._server = None
-
     def closeEvent(self, event) -> None:  # noqa: N802
-        self._cleanup_server()
+        self._teardown()
         super().closeEvent(event)
+
+    def done(self, result: int) -> None:
+        # accept()/reject() do not emit closeEvent, so cover both paths here.
+        self._teardown()
+        super().done(result)

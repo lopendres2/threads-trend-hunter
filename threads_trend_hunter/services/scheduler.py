@@ -9,9 +9,11 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from ..utils import utcnow
+from ..integrations.threads_api import describe_api_error, redact_secrets
 from .accounts import AccountService
 from .backup import BackupService
 from .publishing import PublishingService
+from .rate_limits import note_rate_limit, rate_limit_remaining
 from .settings import SettingsService
 from .trends import TrendService
 
@@ -37,6 +39,11 @@ class SchedulerService:
             job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300},
         )
         self._started = False
+
+    def _safe_error(self, exc: BaseException) -> str:
+        """Return a log-safe, actionable error string with the token redacted."""
+        token = self.accounts.secrets.get("threads_access_token") or ""
+        return redact_secrets(describe_api_error(exc), token)
 
     def start(self) -> None:
         if self._started:
@@ -76,6 +83,9 @@ class SchedulerService:
             id="token_refresh",
             name="Обновление токена",
             replace_existing=True,
+            # Run once after startup so downtime past the expiry is handled
+            # immediately; the job itself skips refresh when not needed.
+            next_run_time=utcnow().replace(microsecond=0),
         )
         self.scheduler.add_job(
             self._backup,
@@ -126,7 +136,7 @@ class SchedulerService:
             if any(result.values()):
                 log.info("Очередь публикаций: %s", result)
         except Exception as exc:  # noqa: BLE001
-            log.exception("Ошибка обработки очереди: %s", exc)
+            log.error("Ошибка обработки очереди: %s", self._safe_error(exc))
 
     def _collect_trends(self) -> None:
         if not self.settings.get_bool("parser_enabled", True):
@@ -136,6 +146,14 @@ class SchedulerService:
             and not self.accounts.has_api_access()
         ):
             return
+        if not self.settings.get_bool("demo_mode", True):
+            remaining = rate_limit_remaining(self.settings)
+            if remaining > 0:
+                log.info(
+                    "Сбор трендов приостановлен: лимит Threads API, осталось %.0f с",
+                    remaining,
+                )
+                return
         try:
             result = self.trends.collect()
             log.info(
@@ -144,25 +162,39 @@ class SchedulerService:
                 result.inserted,
             )
         except Exception as exc:  # noqa: BLE001
-            log.exception("Ошибка автосбора трендов: %s", exc)
+            note_rate_limit(self.settings, exc)
+            log.error("Ошибка автосбора трендов: %s", self._safe_error(exc))
 
     def _sync_account(self) -> None:
         if not self.accounts.has_api_access() or self.settings.get_bool("demo_mode", True):
+            return
+        remaining = rate_limit_remaining(self.settings)
+        if remaining > 0:
+            log.info(
+                "Синхронизация аккаунта приостановлена: лимит Threads API, "
+                "осталось %.0f с",
+                remaining,
+            )
             return
         try:
             self.accounts.sync_profile(demo=False)
             result = self.accounts.sync_own_posts(limit=50, with_insights=True)
             log.info("Автосинхронизация аккаунта: %s", result)
         except Exception as exc:  # noqa: BLE001
-            log.exception("Ошибка синхронизации аккаунта: %s", exc)
+            note_rate_limit(self.settings, exc)
+            log.error("Ошибка синхронизации аккаунта: %s", self._safe_error(exc))
 
     def _refresh_token(self) -> None:
-        if not self.accounts.has_api_access() or self.settings.get_bool("demo_mode", True):
+        # Presence, not has_api_access(): an already expired token is exactly
+        # what a refresh should try to recover.  Demo mode never calls Meta.
+        if not self.accounts.has_token() or self.settings.get_bool("demo_mode", True):
             return
         try:
-            self.accounts.refresh_token()
+            payload = self.accounts.refresh_token()
+            if payload:
+                log.info("Токен Threads обновлён заранее")
         except Exception as exc:  # noqa: BLE001
-            log.warning("Не удалось обновить токен: %s", exc)
+            log.warning("Не удалось обновить токен: %s", self._safe_error(exc))
 
     def _backup(self) -> None:
         try:

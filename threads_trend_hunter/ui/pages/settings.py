@@ -367,23 +367,46 @@ class SettingsPage(BasePage):
         s = self.context.settings
         account = self.context.accounts.active_account()
         demo = s.get_bool("demo_mode", True)
-        token_present = self.context.secrets.has("threads_access_token")
+        token_source = self.context.secrets.source("threads_access_token")
+        token_label = {
+            "memory": "только в памяти",
+            "keyring": "сохранён",
+            "env": "из ENV THREADS_ACCESS_TOKEN",
+        }.get(token_source, "нет")
         if account:
             mode = "ДЕМО" if demo else "THREADS API"
             self.connection_status.setText(f"{account.display_handle} · {mode}")
             details = (
                 f"{account.name or 'Без имени'} · подписчиков: "
                 f"{account.followers_count if account.followers_count is not None else '—'} · "
-                f"токен: {'сохранён' if token_present else 'нет'}"
+                f"токен: {token_label}"
             )
-            if not demo and account.token_expires_at:
-                details += f" · до {local_str(account.token_expires_at, '%d.%m.%Y')}"
+            expiry = self.context.accounts.token_expiry(account)
+            if not demo and expiry:
+                if self.context.accounts.token_is_expired(account=account):
+                    details += " · срок истёк, обновите токен"
+                else:
+                    details += f" · до {local_str(expiry, '%d.%m.%Y %H:%M')}"
+            if token_source != "env" and self.context.secrets.env_is_shadowed(
+                "threads_access_token"
+            ):
+                details += " · ENV-токен игнорируется: используется сохранённый"
             if self.context.accounts.last_secret_warning:
                 details += " · токен только в памяти"
             self.connection_detail.setText(details)
         else:
-            self.connection_status.setText("Аккаунт не подключён")
-            self.connection_detail.setText("Включён демо-режим или ожидается токен.")
+            if token_source == "env":
+                self.connection_status.setText("Аккаунт не подключён · ENV-токен")
+                self.connection_detail.setText(
+                    "Обнаружен THREADS_ACCESS_TOKEN из окружения. Он будет "
+                    "использован как внешний токен; подключите аккаунт, чтобы "
+                    "привязать его к профилю и сроку действия."
+                )
+            else:
+                self.connection_status.setText("Аккаунт не подключён")
+                self.connection_detail.setText(
+                    "Включён демо-режим или ожидается токен."
+                )
         self.demo_check.setChecked(demo)
         self.openai_key.clear()
         self.openai_model.setText(str(s.get("openai_model", "gpt-4o-mini")))
@@ -494,9 +517,17 @@ class SettingsPage(BasePage):
         )
 
     def _refresh_token(self) -> None:
+        def done(_payload) -> None:
+            warning = self.context.accounts.last_secret_warning
+            if warning:
+                self.show_error(warning, "Токен сохранён только в памяти")
+            else:
+                self.notify("Токен обновлён.", "success")
+            self.refresh()
+
         self.run_task(
-            self.context.accounts.refresh_token,
-            lambda _payload: self.notify("Токен обновлён.", "success"),
+            lambda: self.context.accounts.refresh_token(force=True),
+            done,
             on_error=lambda message: self.show_error(message, "Обновление токена"),
         )
 

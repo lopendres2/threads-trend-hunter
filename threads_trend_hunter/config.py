@@ -117,8 +117,12 @@ class SecretStoreError(RuntimeError):
 class SecretStore:
     """Store tokens in the operating system keyring, never in SQLite.
 
-    Environment variables take precedence.  This makes unattended launches
-    and CI runs possible without writing a single secret to disk.
+    A secret saved for the connected account (memory or keyring) takes
+    precedence over an ambient environment variable.  The environment is only
+    a fallback for unattended launches and CI, so ``THREADS_ACCESS_TOKEN``
+    cannot silently replace the token of a different connected account.
+    ``delete()`` removes memory/keyring values only; environment variables are
+    never touched by the application.
     """
 
     ENV_NAMES = {
@@ -139,19 +143,44 @@ class SecretStore:
         except ImportError:
             self._keyring = None
 
-    def get(self, name: str) -> str | None:
+    def env_value(self, name: str) -> str | None:
+        """Return the environment value for a secret, if any."""
         for env_name in self.ENV_NAMES.get(name, ()):
             value = os.getenv(env_name)
-            if value:
+            if value and value.strip():
                 return value.strip()
-        if name in self._memory:
-            return self._memory[name]
+        return None
+
+    def _keyring_value(self, name: str) -> str | None:
         if self._keyring is None:
             return None
         try:
             return self._keyring.get_password(self.service, name)
         except Exception:
             return None
+
+    def get(self, name: str) -> str | None:
+        # Connected-account secrets (memory, then keyring) win over ENV.
+        if name in self._memory and self._memory[name]:
+            return self._memory[name]
+        stored = self._keyring_value(name)
+        if stored:
+            return stored
+        return self.env_value(name)
+
+    def source(self, name: str) -> str:
+        """Where the effective secret comes from: memory, keyring, env or ""."""
+        if self._memory.get(name):
+            return "memory"
+        if self._keyring_value(name):
+            return "keyring"
+        if self.env_value(name):
+            return "env"
+        return ""
+
+    def env_is_shadowed(self, name: str) -> bool:
+        """True when an ENV secret exists but a stored value takes precedence."""
+        return self.source(name) in {"memory", "keyring"} and bool(self.env_value(name))
 
     def set(self, name: str, value: str | None) -> None:
         self.last_write_warning = ""
@@ -180,6 +209,8 @@ class SecretStore:
             raise SecretStoreError(self.last_write_warning) from exc
 
     def delete(self, name: str) -> None:
+        # Only the application-owned copies are removed.  ENV is read-only for
+        # the app: disconnect() must never mutate the user's environment.
         self._memory.pop(name, None)
         if self._keyring is not None:
             try:
