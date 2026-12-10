@@ -144,6 +144,7 @@ class PublishingService:
                 text = publication.text
                 source = publication.source
                 account_id = publication.account_id
+                previous_attempts = publication.attempts or 0
                 demo_mode = self.settings.get_bool("demo_mode", True)
                 allow_demo_publish = self.settings.get_bool("allow_demo_publish", True)
                 # API-4: after Meta answered 429 the scheduler pauses real API
@@ -157,7 +158,7 @@ class PublishingService:
                             f"Повторите примерно через {int(remaining) + 1} с."
                         )
                 publication.status = "publishing"
-                publication.attempts = (publication.attempts or 0) + 1
+                publication.attempts = previous_attempts + 1
                 publication.last_error = ""
             try:
                 expected_source = "demo" if demo_mode else "threads_api"
@@ -211,19 +212,44 @@ class PublishingService:
                     log.info("Пост опубликован в Threads: %s", result.media_id)
                 return self.get(publication_id)  # type: ignore[return-value]
             except Exception as exc:
+                rate_limited = (
+                    isinstance(exc, ThreadsAPIError) and exc.is_rate_limited
+                )
                 if isinstance(exc, ThreadsAPIError):
                     note_rate_limit(self.settings, exc)
                 safe_error = self._safe_error(exc)
                 with self.db.session() as session:
                     publication = session.get(Publication, publication_id)
                     if publication:
-                        publication.status = "failed"
-                        publication.last_error = safe_error[:2000]
-                        if publication.generated_post_id:
-                            post = session.get(GeneratedPost, publication.generated_post_id)
-                            if post:
-                                post.status = "failed"
-                log.error("Публикация %s не удалась: %s", publication_id, safe_error)
+                        if rate_limited:
+                            # A 429 means Meta rejected the request before it
+                            # could create a post.  Keep the publication queued
+                            # and do not count this as a failed attempt, so it
+                            # can be retried after the pause without manual
+                            # rescheduling.  The generated post must stay in
+                            # its previous state as well.
+                            publication.status = "scheduled"
+                            publication.attempts = previous_attempts
+                            publication.last_error = safe_error[:2000]
+                        else:
+                            publication.status = "failed"
+                            publication.last_error = safe_error[:2000]
+                            if publication.generated_post_id:
+                                post = session.get(
+                                    GeneratedPost, publication.generated_post_id
+                                )
+                                if post:
+                                    post.status = "failed"
+                if rate_limited:
+                    log.warning(
+                        "Публикация %s отложена из-за лимита Threads API: %s",
+                        publication_id,
+                        safe_error,
+                    )
+                else:
+                    log.error(
+                        "Публикация %s не удалась: %s", publication_id, safe_error
+                    )
                 raise
 
     def _mark_published(
@@ -343,10 +369,32 @@ class PublishingService:
                     )
                 ).all()
             )
+        demo_mode = self.settings.get_bool("demo_mode", True)
         for publication_id in ids:
+            # The window may have been recorded by an earlier publication in
+            # this loop, not only before process_due() started.  Re-check it so
+            # a 429 cannot cascade through the whole due queue.
+            if not demo_mode:
+                remaining = rate_limit_remaining(self.settings)
+                if remaining > 0:
+                    log.info(
+                        "Публикации приостановлены: лимит Threads API, осталось %.0f с",
+                        remaining,
+                    )
+                    break
             try:
                 self.publish_publication(publication_id)
                 published += 1
+            except ThreadsAPIError as exc:
+                if exc.is_rate_limited:
+                    # The publication itself was restored to scheduled by
+                    # publish_publication(); stop before touching the rest of
+                    # the queue and do not report this as a failed publication.
+                    log.info(
+                        "Публикации приостановлены после ответа 429 Threads API"
+                    )
+                    break
+                failed += 1
             except Exception:
                 failed += 1
         return {"awaiting": awaiting, "published": published, "failed": failed}

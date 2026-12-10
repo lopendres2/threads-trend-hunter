@@ -29,7 +29,13 @@ from threads_trend_hunter.integrations.threads_api import (
     describe_api_error,
     parse_retry_after,
 )
-from threads_trend_hunter.models import Account, Publication, SyncRun
+from threads_trend_hunter.models import (
+    Account,
+    GeneratedPost,
+    OwnPost,
+    Publication,
+    SyncRun,
+)
 from threads_trend_hunter.services.rate_limits import (
     RATE_LIMIT_SNAPSHOT_KEY,
     RATE_LIMIT_UNTIL_KEY,
@@ -578,6 +584,97 @@ class RateLimitHandOffTests(_ServiceFixture):
         saved = self.context.publishing.get(publication.id)
         self.assertEqual(saved.status, "scheduled")
         self.assertEqual(saved.attempts, 0)
+
+    def test_429_from_publish_text_keeps_publication_scheduled(self):
+        publication = self._schedule()
+        fake = _PublishAPI(
+            ThreadsAPIError(
+                "Rate limit reached",
+                status_code=429,
+                error_code=4,
+                retry_after=60,
+            )
+        )
+
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            with self.assertRaises(ThreadsAPIError) as caught:
+                self.context.publishing.publish_publication(publication.id)
+
+        self.assertTrue(caught.exception.is_rate_limited)
+        self.assertEqual(fake.calls, 1)
+        saved = self.context.publishing.get(publication.id)
+        self.assertEqual(saved.status, "scheduled")
+        self.assertEqual(saved.attempts, 0)
+        self.assertIn("Rate limit reached", saved.last_error)
+        self.assertGreater(rate_limit_remaining(self.context.settings), 0)
+        with self.context.db.session() as session:
+            post = session.get(GeneratedPost, saved.generated_post_id)
+            self.assertEqual(post.status, "scheduled")
+            own_posts = session.scalars(
+                select(OwnPost).where(OwnPost.account_id == saved.account_id)
+            ).all()
+            self.assertEqual(own_posts, [])
+
+        # Once the pause is over the same publication can be sent normally.
+        self.context.settings.set(RATE_LIMIT_UNTIL_KEY, "")
+        fake.exc = None
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            resumed = self.context.publishing.publish_publication(publication.id)
+
+        self.assertEqual(resumed.status, "published")
+        self.assertEqual(fake.calls, 2)
+
+    def test_process_due_stops_after_first_429_without_failing_queue(self):
+        self.context.settings.set_many(
+            {
+                "require_manual_approval": False,
+                "auto_publish_enabled": True,
+            }
+        )
+        first = self._schedule(manual=False)
+        second = self._schedule(manual=False)
+        fake = _PublishAPI(
+            ThreadsAPIError(
+                "Rate limit reached",
+                status_code=429,
+                error_code=4,
+                retry_after=60,
+            )
+        )
+        now = utcnow() + timedelta(hours=2)
+
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            result = self.context.publishing.process_due(now=now)
+
+        self.assertEqual(result["published"], 0)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(fake.calls, 1)
+        self.assertGreater(rate_limit_remaining(self.context.settings), 0)
+        for publication in (first, second):
+            saved = self.context.publishing.get(publication.id)
+            self.assertEqual(saved.status, "scheduled")
+            with self.context.db.session() as session:
+                post = session.get(GeneratedPost, saved.generated_post_id)
+                self.assertEqual(post.status, "scheduled")
+        with self.context.db.session() as session:
+            own_posts = session.scalars(
+                select(OwnPost).where(OwnPost.account_id == first.account_id)
+            ).all()
+            self.assertEqual(own_posts, [])
+
+        # The queue was not lost: after the pause both publications go out.
+        self.context.settings.set(RATE_LIMIT_UNTIL_KEY, "")
+        fake.exc = None
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            resumed = self.context.publishing.process_due(now=now)
+
+        self.assertEqual(resumed["published"], 2)
+        self.assertEqual(resumed["failed"], 0)
+        self.assertEqual(fake.calls, 3)
+        for publication in (first, second):
+            self.assertEqual(
+                self.context.publishing.get(publication.id).status, "published"
+            )
 
     def test_process_due_skips_real_api_while_paused_then_resumes(self):
         self.context.settings.set_many(
