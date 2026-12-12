@@ -20,6 +20,7 @@ import requests
 from sqlalchemy import select
 
 from threads_trend_hunter.context import create_context
+from threads_trend_hunter.integrations.demo import DEMO_PROFILE
 from threads_trend_hunter.integrations.threads_api import (
     PublishResult,
     RateLimitInfo,
@@ -42,6 +43,7 @@ from threads_trend_hunter.services.rate_limits import (
     note_rate_limit,
     rate_limit_remaining,
 )
+from threads_trend_hunter.services.trends import CollectResult
 from threads_trend_hunter.utils import utcnow
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -533,15 +535,120 @@ class PublishingMessageTests(_ServiceFixture):
                 self.context.publishing.publish_publication(publication.id)
 
         saved = self.context.publishing.get(publication.id)
-        self.assertEqual(saved.status, "failed")
+        self.assertEqual(saved.status, "uncertain")
         self.assertIn("Результат запроса неизвестен", saved.last_error)
         self.assertIn("Проверьте публикацию", saved.last_error)
+        self.assertIn("Автоматический повтор заблокирован", saved.last_error)
         self.assertEqual(fake.calls, 1)
 
-        # process_due only picks `scheduled` rows, so a failed ambiguous
+        # process_due only picks `scheduled` rows, so an uncertain
         # publication can never be re-sent automatically.
         self.context.publishing.process_due(now=utcnow() + timedelta(days=1))
         self.assertEqual(fake.calls, 1)
+
+
+class PublishingUncertainTests(_ServiceFixture):
+    def _post_status(self, publication: Publication) -> str | None:
+        with self.context.db.session() as session:
+            post = session.get(GeneratedPost, publication.generated_post_id)
+            return post.status if post is not None else None
+
+    def _own_posts(self, external_id: str) -> list[OwnPost]:
+        with self.context.db.session() as session:
+            return list(
+                session.scalars(
+                    select(OwnPost).where(OwnPost.external_id == external_id)
+                ).all()
+            )
+
+    def test_uncertain_post_requires_manual_check_and_cannot_be_rescheduled(self):
+        publication = self._schedule()
+        fake = _PublishAPI(
+            ThreadsAPIUncertainError("Connection dropped", network_error=True)
+        )
+
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            with self.assertRaises(ThreadsAPIUncertainError):
+                self.context.publishing.publish_publication(publication.id)
+
+        saved = self.context.publishing.get(publication.id)
+        self.assertEqual(saved.status, "uncertain")
+        self.assertEqual(self._post_status(saved), "uncertain")
+        self.assertIn("Автоматический повтор заблокирован", saved.last_error)
+        self.assertEqual(fake.calls, 1)
+
+        self.context.publishing.process_due(now=utcnow() + timedelta(days=1))
+        self.assertEqual(fake.calls, 1)
+
+        with self.assertRaises(ValueError):
+            self.context.publishing.reschedule(
+                publication.id, utcnow() + timedelta(hours=2)
+            )
+        with self.assertRaises(ValueError):
+            self.context.publishing.publish_publication(publication.id)
+        with self.assertRaises(ValueError):
+            self.context.publishing.approve(publication.id)
+
+    def test_successful_post_with_local_save_error_is_uncertain(self):
+        publication = self._schedule()
+        fake = _PublishAPI()
+
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            with patch.object(
+                self.context.publishing,
+                "_mark_published",
+                side_effect=RuntimeError("disk full"),
+            ):
+                with self.assertRaises(ThreadsAPIUncertainError):
+                    self.context.publishing.publish_publication(publication.id)
+
+        saved = self.context.publishing.get(publication.id)
+        self.assertEqual(saved.status, "uncertain")
+        self.assertEqual(self._post_status(saved), "uncertain")
+        self.assertIn("локальное сохранение", saved.last_error)
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(self._own_posts("external-resilience"), [])
+
+        with self.assertRaises(ValueError):
+            self.context.publishing.reschedule(
+                publication.id, utcnow() + timedelta(hours=2)
+            )
+
+    def test_pre_send_error_stays_failed_and_can_be_rescheduled(self):
+        publication = self._schedule()
+        with self.context.db.session() as session:
+            stored = session.get(Publication, publication.id)
+            stored.source = "demo"
+
+        fake = _PublishAPI()
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            with self.assertRaises(ThreadsAPIError):
+                self.context.publishing.publish_publication(publication.id)
+
+        saved = self.context.publishing.get(publication.id)
+        self.assertEqual(saved.status, "failed")
+        self.assertEqual(self._post_status(saved), "failed")
+        self.assertEqual(fake.calls, 0)
+
+        rescheduled = self.context.publishing.reschedule(
+            publication.id, utcnow() + timedelta(hours=2)
+        )
+        self.assertEqual(rescheduled.status, "scheduled")
+        self.assertEqual(self._post_status(rescheduled), "scheduled")
+
+    def test_normal_publication_succeeds(self):
+        publication = self._schedule()
+        fake = _PublishAPI()
+
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            published = self.context.publishing.publish_publication(publication.id)
+
+        self.assertEqual(published.status, "published")
+        self.assertEqual(self._post_status(published), "published")
+        self.assertEqual(fake.calls, 1)
+        own_posts = self._own_posts("external-resilience")
+        self.assertEqual(len(own_posts), 1)
+        self.assertEqual(own_posts[0].account_id, self.account_id)
 
 
 class RateLimitHandOffTests(_ServiceFixture):
@@ -777,6 +884,262 @@ class CollectionPermissionHintTests(_ServiceFixture):
         self.assertIsNotNone(run)
         self.assertEqual(run.status, "error")
         self.assertIn("threads_content_publish", run.message)
+
+
+class CollectionOutcomeTests(_ServiceFixture):
+    @staticmethod
+    def _item(index: int) -> dict:
+        return {
+            "id": f"outcome-{index}",
+            "text": f"Trend {index}",
+            "username": "author",
+            "timestamp": utcnow().isoformat(),
+        }
+
+    def _collect(self, responses, *, keywords=("one",)):
+        class _SearchAPI:
+            def __init__(self):
+                self.responses = list(responses)
+                self.calls: list[str] = []
+
+            def search_posts(self, query, **_kwargs):
+                self.calls.append(query)
+                response = self.responses.pop(0)
+                if isinstance(response, BaseException):
+                    raise response
+                return response
+
+        fake = _SearchAPI()
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            result = self.context.trends.collect(keywords=list(keywords))
+        return result, fake
+
+    def test_collection_full_success(self):
+        from threads_trend_hunter.ui.pages.settings import collection_notice
+
+        result, fake = self._collect([[self._item(1)]])
+
+        self.assertEqual(result.outcome, "success")
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.fetched, 1)
+        self.assertEqual(fake.calls, ["one"])
+        tone, message = collection_notice(result, TOKEN)
+        self.assertEqual(tone, "success")
+        self.assertIn("Найдено 1", message)
+
+    def test_collection_partial_success_is_not_reported_as_full_success(self):
+        from threads_trend_hunter.ui.pages.settings import collection_notice
+
+        error = ThreadsAPIError(
+            "Missing permission", status_code=403, error_code=10
+        )
+        result, fake = self._collect(
+            [[self._item(1)], error], keywords=("one", "two")
+        )
+
+        self.assertEqual(result.outcome, "partial")
+        self.assertEqual(result.fetched, 1)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("threads_content_publish", result.errors[0])
+        self.assertEqual(fake.calls, ["one", "two"])
+        tone, message = collection_notice(result, TOKEN)
+        self.assertEqual(tone, "warning")
+        self.assertIn("Найдено 1", message)
+        self.assertIn("Часть запросов не удалась", message)
+        self.assertIn("threads_content_publish", message)
+
+    def test_collection_full_401_is_failure_without_token_leak(self):
+        from threads_trend_hunter.ui.pages.settings import collection_notice
+
+        error = ThreadsAPIError(
+            f"Token {TOKEN} rejected",
+            status_code=401,
+            error_code=190,
+            secrets=(TOKEN,),
+        )
+        result, _fake = self._collect([error])
+
+        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(result.fetched, 0)
+        self.assertEqual(len(result.errors), 1)
+        self.assertNotIn(TOKEN, result.errors[0])
+        tone, message = collection_notice(result, TOKEN)
+        self.assertEqual(tone, "danger")
+        self.assertIn("Сбор трендов не удался", message)
+        self.assertNotIn(TOKEN, message)
+
+    def test_collection_full_429_is_failure_and_stops_keywords(self):
+        from threads_trend_hunter.ui.pages.settings import collection_notice
+
+        error = ThreadsAPIError(
+            "Rate limit reached",
+            status_code=429,
+            error_code=4,
+            retry_after=60,
+            secrets=(TOKEN,),
+        )
+        result, fake = self._collect([error], keywords=("one", "two"))
+
+        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(result.fetched, 0)
+        self.assertEqual(len(result.errors), 1)
+        self.assertEqual(fake.calls, ["one"])
+        self.assertGreater(rate_limit_remaining(self.context.settings), 0)
+        tone, message = collection_notice(result, TOKEN)
+        self.assertEqual(tone, "danger")
+        self.assertIn("Сбор трендов не удался", message)
+        self.assertNotIn(TOKEN, message)
+
+    def test_scheduler_logs_partial_collection_safely(self):
+        result = CollectResult(
+            fetched=1,
+            inserted=0,
+            updated=0,
+            scored=0,
+            message="partial",
+            errors=[f"token {TOKEN} rejected"],
+        )
+        with patch.object(self.context.trends, "collect", return_value=result):
+            with self.assertLogs(
+                "threads_trend_hunter.scheduler", level="WARNING"
+            ) as logs:
+                self.context.scheduler._collect_trends()
+
+        output = "\n".join(logs.output)
+        self.assertIn("частично", output)
+        self.assertIn("token", output)
+        self.assertNotIn(TOKEN, output)
+
+
+class AccountSyncFailClosedTests(_ServiceFixture):
+    def _active_id(self) -> int | None:
+        account = self.context.accounts.active_account()
+        return account.id if account is not None else None
+
+    def _own_post_keys(self) -> set[tuple[int, str]]:
+        with self.context.db.session() as session:
+            return {
+                (post.account_id, post.external_id)
+                for post in session.scalars(select(OwnPost)).all()
+            }
+
+    def _remove_stored_token(self) -> None:
+        """Hide the fixture token without touching a real keyring/env token."""
+        self.context.secrets._memory.pop("threads_access_token", None)
+        self.context.secrets._keyring = None
+
+    def test_real_profile_without_token_fails_closed(self):
+        self._remove_stored_token()
+        active_before = self._active_id()
+        posts_before = self._own_post_keys()
+
+        with patch.dict(os.environ, {"THREADS_ACCESS_TOKEN": ""}, clear=False):
+            with self.assertRaises(ThreadsAPIError) as caught:
+                self.context.accounts.sync_profile()
+
+            self.assertIn("токен", str(caught.exception).lower())
+            self.assertEqual(self._active_id(), active_before)
+            self.assertEqual(self._own_post_keys(), posts_before)
+
+            with self.assertRaises(ThreadsAPIError):
+                self.context.accounts.sync_own_posts()
+        self.assertEqual(self._active_id(), active_before)
+        self.assertEqual(self._own_post_keys(), posts_before)
+
+    def test_real_profile_with_expired_token_fails_closed(self):
+        with self.context.db.session() as session:
+            account = session.get(Account, self.account_id)
+            account.token_expires_at = utcnow() - timedelta(hours=1)
+        active_before = self._active_id()
+        posts_before = self._own_post_keys()
+
+        with self.assertRaises(ThreadsAPIError) as caught:
+            self.context.accounts.sync_profile()
+
+        self.assertIn("истёк", str(caught.exception).lower())
+        self.assertEqual(self._active_id(), active_before)
+        self.assertEqual(self._own_post_keys(), posts_before)
+
+        with self.assertRaises(ThreadsAPIError):
+            self.context.accounts.sync_own_posts()
+        self.assertEqual(self._active_id(), active_before)
+        self.assertEqual(self._own_post_keys(), posts_before)
+
+    def test_real_api_error_does_not_return_demo_data(self):
+        error = ThreadsAPIError(
+            "Token rejected", status_code=401, error_code=190
+        )
+
+        class _FailingAPI:
+            def get_me(self):
+                raise error
+
+            def get_own_posts(self, **_kwargs):
+                raise error
+
+        active_before = self._active_id()
+        posts_before = self._own_post_keys()
+        with patch.object(
+            self.context.accounts, "api", return_value=_FailingAPI()
+        ):
+            with self.assertRaises(ThreadsAPIError):
+                self.context.accounts.sync_profile()
+
+            with self.assertRaises(ThreadsAPIError):
+                self.context.accounts.sync_own_posts(limit=5)
+
+        self.assertEqual(self._active_id(), active_before)
+        self.assertEqual(self._own_post_keys(), posts_before)
+
+    def test_real_sync_success(self):
+        class _SuccessAPI:
+            def get_me(self):
+                return {
+                    "id": "acc-resilience",
+                    "username": "resilience-new",
+                    "name": "Resilience New",
+                }
+
+            def user_insights(self, _metrics):
+                return {"data": []}
+
+            def get_own_posts(self, *, limit, since):
+                return [
+                    {
+                        "id": "sync-real-1",
+                        "text": "Real post",
+                        "timestamp": utcnow().isoformat(),
+                    }
+                ]
+
+            def media_insights(self, _media_id):
+                return {"data": []}
+
+        fake = _SuccessAPI()
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            account = self.context.accounts.sync_profile()
+            result = self.context.accounts.sync_own_posts(
+                limit=5, with_insights=False
+            )
+
+        self.assertEqual(account.threads_user_id, "acc-resilience")
+        self.assertEqual(account.username, "resilience-new")
+        self.assertEqual(result, {"fetched": 1, "inserted": 1, "updated": 0})
+        self.assertIn(
+            (self.account_id, "sync-real-1"), self._own_post_keys()
+        )
+
+    def test_demo_sync_still_works_without_token(self):
+        self._remove_stored_token()
+        self.context.settings.set("demo_mode", True)
+
+        with patch.dict(os.environ, {"THREADS_ACCESS_TOKEN": ""}, clear=False):
+            account = self.context.accounts.sync_profile()
+            result = self.context.accounts.sync_own_posts()
+
+        self.assertEqual(account.threads_user_id, DEMO_PROFILE["id"])
+        self.assertGreater(result["fetched"], 0)
+        self.assertEqual(result["inserted"], 0)
 
 
 if __name__ == "__main__":

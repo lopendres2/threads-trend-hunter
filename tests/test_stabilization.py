@@ -48,9 +48,10 @@ class StabilizationTests(unittest.TestCase):
         with self.context.db.session() as session:
             stored_publication = session.get(Publication, publication.id)
             stored_post = session.get(GeneratedPost, post.id)
-            self.assertEqual(stored_publication.status, "failed")
+            self.assertEqual(stored_publication.status, "uncertain")
             self.assertIn("прервана", stored_publication.last_error)
-            self.assertEqual(stored_post.status, "failed")
+            self.assertIn("Проверьте публикацию", stored_publication.last_error)
+            self.assertEqual(stored_post.status, "uncertain")
 
     def test_disconnect_creates_active_demo_account(self):
         with tempfile.TemporaryDirectory() as tmp:

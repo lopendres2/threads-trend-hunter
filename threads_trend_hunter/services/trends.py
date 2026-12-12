@@ -42,6 +42,13 @@ class CollectResult:
     message: str
     errors: list[str]
 
+    @property
+    def outcome(self) -> str:
+        """Classify a cycle without losing a partial result."""
+        if not self.errors:
+            return "success"
+        return "partial" if self.fetched > 0 else "failed"
+
 
 class TrendService:
     def __init__(

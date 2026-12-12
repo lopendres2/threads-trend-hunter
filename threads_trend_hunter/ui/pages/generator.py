@@ -248,6 +248,7 @@ class GeneratorPage(BasePage):
             "published": "sage",
             "failed": "danger",
             "rejected": "danger",
+            "uncertain": "danger",
         }.get(post.status, "muted")
         top.addWidget(Badge(VARIANT_STATUS_LABELS.get(post.status, post.status), status_tone))
         layout.addLayout(top)
@@ -256,7 +257,7 @@ class GeneratorPage(BasePage):
         editor.setPlainText(post.text)
         editor.setMinimumHeight(118)
         editor.setMaximumHeight(180)
-        locked = post.status in {"published", "publishing"}
+        locked = post.status in {"published", "publishing", "uncertain"}
         editor.setReadOnly(locked)
         layout.addWidget(editor)
         counter = QLabel()
@@ -313,7 +314,9 @@ class GeneratorPage(BasePage):
         publish.clicked.connect(
             lambda _=False, pid=post.id, ed=editor: self._publish(pid, ed)
         )
-        publish.setEnabled(post.status not in {"published", "publishing", "rejected"})
+        publish.setEnabled(
+            post.status not in {"published", "publishing", "rejected", "uncertain"}
+        )
         actions.addWidget(publish)
         layout.addLayout(actions)
 
@@ -328,6 +331,15 @@ class GeneratorPage(BasePage):
         elif publication and publication.status == "published":
             hint = QLabel(f"Опубликовано {local_str(publication.published_at)}")
             hint.setObjectName("success")
+            layout.addWidget(hint)
+        elif publication and publication.status == "uncertain":
+            hint = QLabel(
+                "Результат публикации неизвестен. Проверьте пост в Threads "
+                "перед повторной отправкой."
+            )
+            hint.setObjectName("danger")
+            hint.setWordWrap(True)
+            hint.setToolTip(publication.last_error or "")
             layout.addWidget(hint)
         return card
 

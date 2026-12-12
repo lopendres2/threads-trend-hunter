@@ -102,6 +102,24 @@ class AccountService:
         """Token exists and is not known to be expired."""
         return self.has_token() and not self.token_is_expired()
 
+    def _require_real_sync_access(self) -> None:
+        """Fail closed instead of silently falling back to demo data.
+
+        A real account may be selected even when its token is missing or has
+        expired.  Returning demo data in that situation makes the UI look
+        successful and can mislead the user; raise a clear, safe error instead.
+        """
+        if not self.has_token():
+            raise ThreadsAPIError(
+                "Синхронизация реального аккаунта недоступна: токен Threads "
+                "не подключён. Подключите аккаунт в настройках."
+            )
+        if self.token_is_expired():
+            raise ThreadsAPIError(
+                "Синхронизация реального аккаунта недоступна: срок действия "
+                "токена Threads истёк. Обновите токен в настройках."
+            )
+
     def needs_token_refresh(
         self,
         *,
@@ -416,8 +434,9 @@ class AccountService:
     # ----------------------------------------------------------------- sync
     def sync_profile(self, *, demo: bool | None = None) -> Account:
         demo = self.settings.get_bool("demo_mode", True) if demo is None else demo
-        if demo or not self.has_api_access():
+        if demo:
             return self.ensure_demo_account()
+        self._require_real_sync_access()
         api = self.api()
         profile = api.get_me()
         followers = None
@@ -470,7 +489,7 @@ class AccountService:
         return account
 
     def sync_own_posts(self, *, limit: int = 50, with_insights: bool = True) -> dict[str, int]:
-        if self.settings.get_bool("demo_mode", True) or not self.has_api_access():
+        if self.settings.get_bool("demo_mode", True):
             account = self.ensure_demo_account()
             with self.db.session() as session:
                 fetched = int(
@@ -480,6 +499,7 @@ class AccountService:
                     or 0
                 )
             return {"fetched": fetched, "inserted": 0, "updated": 0}
+        self._require_real_sync_access()
         api = self.api()
         run_id = self._start_run("own_posts")
         fetched = inserted = updated = 0

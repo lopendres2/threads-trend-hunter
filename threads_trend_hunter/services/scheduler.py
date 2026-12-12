@@ -40,7 +40,7 @@ class SchedulerService:
         )
         self._started = False
 
-    def _safe_error(self, exc: BaseException) -> str:
+    def _safe_error(self, exc: BaseException | str) -> str:
         """Return a log-safe, actionable error string with the token redacted."""
         token = self.accounts.secrets.get("threads_access_token") or ""
         return redact_secrets(describe_api_error(exc), token)
@@ -156,11 +156,31 @@ class SchedulerService:
                 return
         try:
             result = self.trends.collect()
-            log.info(
-                "Автосбор трендов: получено %d, новых %d",
-                result.fetched,
-                result.inserted,
-            )
+            fetched = getattr(result, "fetched", 0)
+            inserted = getattr(result, "inserted", 0)
+            errors = [
+                self._safe_error(error)
+                for error in (getattr(result, "errors", []) or [])
+            ]
+            if not errors:
+                log.info(
+                    "Автосбор трендов: получено %d, новых %d",
+                    fetched,
+                    inserted,
+                )
+            elif fetched > 0:
+                log.warning(
+                    "Автосбор трендов завершён частично: получено %d, новых %d; "
+                    "ошибки: %s",
+                    fetched,
+                    inserted,
+                    "; ".join(errors),
+                )
+            else:
+                log.error(
+                    "Автосбор трендов не удался: %s",
+                    "; ".join(errors),
+                )
         except Exception as exc:  # noqa: BLE001
             note_rate_limit(self.settings, exc)
             log.error("Ошибка автосбора трендов: %s", self._safe_error(exc))

@@ -19,7 +19,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...services.publishing import PUBLICATION_STATUS_LABELS
+from ...services.publishing import (
+    PUBLICATION_STATUS_LABELS,
+    UNCERTAIN_PUBLICATION_HINT,
+)
 from ...utils import local_str, utcnow
 from ..dialogs import EditTextDialog, ScheduleDialog, confirm_publish
 from ..widgets import (
@@ -215,9 +218,12 @@ class PublishingPage(BasePage):
                 "failed": "danger",
                 "cancelled": "muted",
                 "publishing": "blue",
+                "uncertain": "danger",
             }.get(publication.status, "muted")
             badge = Badge(PUBLICATION_STATUS_LABELS.get(publication.status, publication.status), tone)
             badge.setContentsMargins(6, 0, 6, 0)
+            if publication.status == "uncertain":
+                badge.setToolTip(publication.last_error or UNCERTAIN_PUBLICATION_HINT)
             cell = QWidget()
             cell_layout = QHBoxLayout(cell)
             cell_layout.setContentsMargins(4, 0, 4, 0)
@@ -234,7 +240,12 @@ class PublishingPage(BasePage):
             self.table.setItem(row, 4, QTableWidgetItem(publication.topic or "—"))
             actions = self._actions_widget(publication)
             self.table.setCellWidget(row, 5, actions)
-            if publication.last_error:
+            if publication.status == "uncertain":
+                text.setToolTip(
+                    f"{publication.text}\n\nВнимание: "
+                    f"{publication.last_error or UNCERTAIN_PUBLICATION_HINT}"
+                )
+            elif publication.last_error:
                 text.setToolTip(f"{publication.text}\n\nОшибка: {publication.last_error}")
 
     def _actions_widget(self, publication) -> QWidget:
@@ -284,6 +295,13 @@ class PublishingPage(BasePage):
                 )
             )
             layout.addWidget(open_button)
+        if publication.status == "uncertain":
+            warning = QLabel("Проверьте в Threads")
+            warning.setObjectName("warning")
+            warning.setToolTip(
+                publication.last_error or UNCERTAIN_PUBLICATION_HINT
+            )
+            layout.addWidget(warning)
         return widget
 
     # ---------------------------------------------------------------- actions

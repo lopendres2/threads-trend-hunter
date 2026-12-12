@@ -25,12 +25,26 @@ from PySide6.QtWidgets import (
 )
 
 from ...config import SecretStoreError
+from ...integrations.threads_api import redact_secrets
 from ...logging_setup import recent_logs
 from ...utils import local_str
 from ..dialogs import OAuthDialog
 from ..widgets import BasePage, Card, PageHeader, SectionHeader
 
 log = logging.getLogger("threads_trend_hunter.settings_ui")
+
+
+def collection_notice(result, token: str = "") -> tuple[str, str]:
+    """Build a safe UI message for a completed trend-collection cycle."""
+    counts = f"Найдено {result.fetched}, новых {result.inserted}."
+    errors = [redact_secrets(str(error), token) for error in (result.errors or [])]
+    if not errors:
+        return "success", counts
+    first = errors[0]
+    extra = f" Ещё ошибок: {len(errors) - 1}." if len(errors) > 1 else ""
+    if result.fetched > 0:
+        return "warning", f"{counts} Часть запросов не удалась: {first}{extra}"
+    return "danger", f"Сбор трендов не удался. {first}{extra}"
 
 
 class SettingsPage(BasePage):
@@ -497,7 +511,9 @@ class SettingsPage(BasePage):
         self.run_task(
             lambda: self.context.accounts.sync_profile(),
             lambda _account: (self.notify("Профиль обновлён.", "success"), self.refresh()),
-            on_error=lambda message: self.show_error(message, "Профиль"),
+            on_error=lambda message: self.show_error(
+                message, "Синхронизация профиля не выполнена"
+            ),
         )
 
     def _sync_posts(self) -> None:
@@ -513,7 +529,9 @@ class SettingsPage(BasePage):
                 self.refresh(),
                 self.signals.data_changed.emit(),
             ),
-            on_error=lambda message: self.show_error(message, "Синхронизация"),
+            on_error=lambda message: self.show_error(
+                message, "Синхронизация публикаций не выполнена"
+            ),
         )
 
     def _refresh_token(self) -> None:
@@ -617,14 +635,18 @@ class SettingsPage(BasePage):
         self.notify("Запускаю сбор…")
         self.run_task(
             self.context.trends.collect,
-            lambda result: (
-                self.notify(
-                    f"Собрано {result.fetched}, новых {result.inserted}.", "success"
-                ),
-                self.signals.data_changed.emit(),
-            ),
+            self._on_collected,
             on_error=lambda message: self.show_error(message, "Сбор трендов"),
         )
+
+    def _on_collected(self, result) -> None:
+        token = self.context.secrets.get("threads_access_token") or ""
+        tone, message = collection_notice(result, token)
+        if tone == "danger":
+            self.show_error(message, "Сбор трендов")
+        else:
+            self.notify(message, tone)
+        self.signals.data_changed.emit()
 
     def _save_publishing(self) -> None:
         if self.auto_check.isChecked():

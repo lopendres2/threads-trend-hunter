@@ -27,6 +27,7 @@ VARIANT_STATUS_LABELS = {
     "failed": "Ошибка",
     "rejected": "Отклонён",
     "cancelled": "Отменён",
+    "uncertain": "Проверить в Threads",
 }
 
 
@@ -177,8 +178,16 @@ class GenerationService:
             publication = session.scalar(
                 select(Publication).where(Publication.generated_post_id == post.id)
             )
-            if publication is not None and publication.status in {"published", "publishing"}:
+            if publication is not None and publication.status in {
+                "published",
+                "publishing",
+            }:
                 raise ValueError("Опубликованный пост нельзя редактировать.")
+            if publication is not None and publication.status == "uncertain":
+                raise ValueError(
+                    "Текст поста с неподтверждённой публикацией нельзя изменить: "
+                    "сначала проверьте результат в Threads."
+                )
             post.text = text
             if publication is not None and publication.status in {
                 "scheduled",

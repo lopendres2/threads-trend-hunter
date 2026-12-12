@@ -253,7 +253,7 @@ class DashboardPage(BasePage):
             top.addStretch()
             tone = (
                 "gold"
-                if publication.status == "awaiting_approval"
+                if publication.status in {"awaiting_approval", "uncertain"}
                 else "accent"
             )
             top.addWidget(Badge(PUBLICATION_STATUS_LABELS.get(publication.status, publication.status), tone))

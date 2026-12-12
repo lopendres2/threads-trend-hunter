@@ -20,6 +20,7 @@ from ..integrations.demo import demo_publish
 from ..integrations.threads_api import (
     ThreadsAPI,
     ThreadsAPIError,
+    ThreadsAPIUncertainError,
     describe_api_error,
     redact_secrets,
 )
@@ -38,7 +39,13 @@ PUBLICATION_STATUS_LABELS = {
     "published": "Опубликовано",
     "failed": "Ошибка",
     "cancelled": "Отменено",
+    "uncertain": "Проверить в Threads",
 }
+
+UNCERTAIN_PUBLICATION_HINT = (
+    "Результат публикации неизвестен. Проверьте публикацию непосредственно "
+    "в Threads перед повторной отправкой. Автоматический повтор заблокирован."
+)
 
 
 def validate_threads_text(text: str) -> str:
@@ -62,6 +69,12 @@ class PublishingService:
         secrets = getattr(self.accounts, "secrets", None)
         token = secrets.get("threads_access_token") if secrets is not None else ""
         return redact_secrets(describe_api_error(exc), token or "")
+
+    @staticmethod
+    def _reject_uncertain(publication: Publication) -> None:
+        """Block any state change that could resend a possibly published post."""
+        if publication.status == "uncertain":
+            raise ValueError(UNCERTAIN_PUBLICATION_HINT)
 
     # --------------------------------------------------------------- create
     def schedule(
@@ -93,8 +106,10 @@ class PublishingService:
             if publication is None:
                 publication = Publication(generated_post_id=post.id)
                 session.add(publication)
-            elif publication.status == "published":
-                raise ValueError("Этот вариант уже опубликован.")
+            else:
+                self._reject_uncertain(publication)
+                if publication.status == "published":
+                    raise ValueError("Этот вариант уже опубликован.")
             publication.account_id = post.account_id
             publication.text = text
             publication.topic = trend.topic if trend else classify_topic(text)
@@ -133,6 +148,7 @@ class PublishingService:
                 publication = session.get(Publication, publication_id)
                 if publication is None:
                     raise ValueError("Публикация не найдена.")
+                self._reject_uncertain(publication)
                 if publication.status == "published":
                     raise ValueError("Публикация уже выполнена.")
                 if publication.status == "publishing":
@@ -160,6 +176,7 @@ class PublishingService:
                 publication.status = "publishing"
                 publication.attempts = previous_attempts + 1
                 publication.last_error = ""
+            published_locally = False
             try:
                 expected_source = "demo" if demo_mode else "threads_api"
                 if source != expected_source:
@@ -176,13 +193,14 @@ class PublishingService:
                             "Демо-публикация отключена в настройках. Подключите Threads API."
                         )
                     result = demo_publish(text)
-                    self._mark_published(
+                    self._save_published_result(
                         publication_id,
                         external_id=result["id"],
                         permalink=result["permalink"],
                         source="demo",
                         metrics=None,
                     )
+                    published_locally = True
                     log.info("ДЕМО: публикация %s имитирована", publication_id)
                 else:
                     # API-1: publish only as the account stored in the
@@ -202,22 +220,37 @@ class PublishingService:
                             "Отправка запрещена."
                         )
                     result = api.publish_text(text)
-                    self._mark_published(
+                    self._save_published_result(
                         publication_id,
                         external_id=result.media_id,
                         permalink=result.permalink,
                         source="threads_api",
                         metrics=result.raw,
                     )
+                    published_locally = True
                     log.info("Пост опубликован в Threads: %s", result.media_id)
                 return self.get(publication_id)  # type: ignore[return-value]
             except Exception as exc:
+                if published_locally:
+                    # The remote post and its local copy are already saved.
+                    # Never downgrade a completed publication because a later
+                    # read/log step failed.
+                    log.warning(
+                        "Публикация %s уже сохранена локально, ошибка после "
+                        "успешной отправки: %s",
+                        publication_id,
+                        self._safe_error(exc),
+                    )
+                    raise
                 rate_limited = (
                     isinstance(exc, ThreadsAPIError) and exc.is_rate_limited
                 )
                 if isinstance(exc, ThreadsAPIError):
                     note_rate_limit(self.settings, exc)
                 safe_error = self._safe_error(exc)
+                uncertain = (
+                    isinstance(exc, ThreadsAPIError) and exc.uncertain
+                )
                 with self.db.session() as session:
                     publication = session.get(Publication, publication_id)
                     if publication:
@@ -231,6 +264,21 @@ class PublishingService:
                             publication.status = "scheduled"
                             publication.attempts = previous_attempts
                             publication.last_error = safe_error[:2000]
+                        elif uncertain:
+                            # The POST may have created a post in Threads, or
+                            # Threads succeeded but the local OwnPost save
+                            # failed.  Never retry automatically: require the
+                            # user to verify the result in Threads first.
+                            publication.status = "uncertain"
+                            publication.last_error = (
+                                f"{safe_error} {UNCERTAIN_PUBLICATION_HINT}"
+                            )[:2000]
+                            if publication.generated_post_id:
+                                post = session.get(
+                                    GeneratedPost, publication.generated_post_id
+                                )
+                                if post:
+                                    post.status = "uncertain"
                         else:
                             publication.status = "failed"
                             publication.last_error = safe_error[:2000]
@@ -243,6 +291,12 @@ class PublishingService:
                 if rate_limited:
                     log.warning(
                         "Публикация %s отложена из-за лимита Threads API: %s",
+                        publication_id,
+                        safe_error,
+                    )
+                elif uncertain:
+                    log.warning(
+                        "Публикация %s требует проверки в Threads: %s",
                         publication_id,
                         safe_error,
                     )
@@ -309,6 +363,30 @@ class PublishingService:
                     own.likes = metrics.get("likes")
                     own.replies = metrics.get("replies")
                     own.reposts = metrics.get("reposts")
+
+    def _save_published_result(
+        self,
+        publication_id: int,
+        *,
+        external_id: str,
+        permalink: str,
+        source: str,
+        metrics: dict | None,
+    ) -> None:
+        """Persist a remote success; a local failure must stay uncertain."""
+        try:
+            self._mark_published(
+                publication_id,
+                external_id=external_id,
+                permalink=permalink,
+                source=source,
+                metrics=metrics,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ThreadsAPIUncertainError(
+                "Threads принял публикацию, но локальное сохранение результата "
+                f"не удалось: {self._safe_error(exc)}"
+            ) from exc
 
     def process_due(self, *, now: datetime | None = None) -> dict[str, int]:
         now = as_utc(now) or utcnow()
@@ -407,6 +485,7 @@ class PublishingService:
             publication = session.get(Publication, publication_id)
             if publication is None:
                 raise ValueError("Публикация не найдена.")
+            self._reject_uncertain(publication)
             if publication.status == "published":
                 raise ValueError("Опубликованный пост нельзя отменить из очереди.")
             if publication.status == "publishing":
@@ -427,6 +506,7 @@ class PublishingService:
             publication = session.get(Publication, publication_id)
             if publication is None:
                 raise ValueError("Публикация не найдена.")
+            self._reject_uncertain(publication)
             if publication.status == "published":
                 raise ValueError("Опубликованный пост нельзя перенести.")
             if publication.status == "publishing":
@@ -455,6 +535,7 @@ class PublishingService:
             publication = session.get(Publication, publication_id)
             if publication is None:
                 raise ValueError("Публикация не найдена.")
+            self._reject_uncertain(publication)
             if publication.status in {"published", "publishing"}:
                 raise ValueError("Текст уже опубликованного поста нельзя изменить.")
             publication.text = text
@@ -574,14 +655,17 @@ class PublishingService:
                 ).all()
             )
             for publication in stale:
-                publication.status = "failed"
+                # A process may have died after Threads accepted the POST but
+                # before the local result was saved.  Treat it as uncertain, not
+                # failed, so the scheduler can never resend it automatically.
+                publication.status = "uncertain"
                 publication.last_error = (
-                    "Публикация была прервана. Проверьте Threads и повторите вручную."
+                    f"Публикация была прервана. {UNCERTAIN_PUBLICATION_HINT}"
                 )
                 if publication.generated_post_id:
                     post = session.get(GeneratedPost, publication.generated_post_id)
                     if post is not None:
-                        post.status = "failed"
+                        post.status = "uncertain"
                         post.updated_at = utcnow()
                 recovered += 1
         return recovered
