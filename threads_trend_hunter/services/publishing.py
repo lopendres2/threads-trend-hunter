@@ -391,6 +391,11 @@ class PublishingService:
     def process_due(self, *, now: datetime | None = None) -> dict[str, int]:
         now = as_utc(now) or utcnow()
         awaiting = published = failed = 0
+        active = self.accounts.active_account()
+        if active is None:
+            log.info("Очередь публикаций: активный аккаунт не выбран")
+            return {"awaiting": awaiting, "published": published, "failed": failed}
+        active_account_id = active.id
         with self.db.session() as session:
             due = list(
                 session.scalars(
@@ -398,6 +403,7 @@ class PublishingService:
                     .where(
                         Publication.status == "scheduled",
                         Publication.scheduled_at <= now,
+                        Publication.account_id == active_account_id,
                     )
                     .order_by(Publication.scheduled_at)
                     .limit(50)
@@ -444,6 +450,7 @@ class PublishingService:
                     select(Publication.id).where(
                         Publication.status == "scheduled",
                         Publication.scheduled_at <= now,
+                        Publication.account_id == active_account_id,
                     )
                 ).all()
             )

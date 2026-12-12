@@ -226,5 +226,148 @@ class RejectedRescheduleTests(_PublishingFixture, unittest.TestCase):
         self.assertEqual(self._stored_post(post.id).status, "scheduled")
 
 
+class QueueAccountIsolationTests(_PublishingFixture, unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.context.settings.set("auto_publish_enabled", True)
+
+    def _schedule_due(self):
+        post = self._new_post()
+        publication = self.context.publishing.schedule(
+            post.id,
+            utcnow() - timedelta(minutes=1),
+            requires_manual_approval=False,
+        )
+        return post, publication
+
+    def _own_posts_for(self, external_id: str) -> list[OwnPost]:
+        with self.context.db.session() as session:
+            return list(
+                session.scalars(
+                    select(OwnPost).where(OwnPost.external_id == external_id)
+                ).all()
+            )
+
+    def test_demo_publication_is_not_sent_after_switch_to_real_account(self):
+        post, publication = self._schedule_due()
+        real_id = self._create_account("real-account", "real_master")
+        self.context.secrets._memory["threads_access_token"] = "test-token"
+        self.context.settings.set("demo_mode", False)
+        self._activate_only(real_id)
+        fake = _FakeAPI("wrong-account-demo")
+
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            result = self.context.publishing.process_due(
+                now=utcnow() + timedelta(hours=1)
+            )
+
+        self.assertEqual(fake.calls, 0)
+        self.assertEqual(result, {"awaiting": 0, "published": 0, "failed": 0})
+        self.assertEqual(self._stored_publication(publication.id).status, "scheduled")
+        self.assertEqual(self._stored_post(post.id).status, "scheduled")
+        self.assertEqual(self._own_posts_for("wrong-account-demo"), [])
+
+    def test_real_publication_is_not_sent_after_switch_to_demo(self):
+        real_id = self._create_account("real-account", "real_master")
+        self.context.secrets._memory["threads_access_token"] = "test-token"
+        self.context.settings.set("demo_mode", False)
+        self._activate_only(real_id)
+        post, publication = self._schedule_due()
+
+        self.context.settings.set("demo_mode", True)
+        fake = _FakeAPI("wrong-account-real")
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            result = self.context.publishing.process_due(
+                now=utcnow() + timedelta(hours=1)
+            )
+
+        self.assertEqual(fake.calls, 0)
+        self.assertEqual(result, {"awaiting": 0, "published": 0, "failed": 0})
+        self.assertEqual(self._stored_publication(publication.id).status, "scheduled")
+        self.assertEqual(self._stored_post(post.id).status, "scheduled")
+        self.assertEqual(self._own_posts_for("wrong-account-real"), [])
+
+    def test_publication_waits_for_its_deactivated_source_account(self):
+        source_id = self._create_account("source-account", "source_master")
+        other_id = self._create_account("other-account", "other_master")
+        self.context.secrets._memory["threads_access_token"] = "test-token"
+        self.context.settings.set("demo_mode", False)
+        self._activate_only(source_id)
+        post, publication = self._schedule_due()
+
+        self._activate_only(other_id)
+        fake = _FakeAPI("wrong-account-inactive")
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            skipped = self.context.publishing.process_due(
+                now=utcnow() + timedelta(hours=1)
+            )
+        self.assertEqual(fake.calls, 0)
+        self.assertEqual(skipped["published"], 0)
+        self.assertEqual(self._stored_publication(publication.id).status, "scheduled")
+
+        self._activate_only(source_id)
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            resumed = self.context.publishing.process_due(
+                now=utcnow() + timedelta(hours=1)
+            )
+
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(resumed["published"], 1)
+        self.assertEqual(self._stored_publication(publication.id).status, "published")
+        self.assertEqual(self._stored_post(post.id).status, "published")
+        own = self._own_posts_for("wrong-account-inactive")
+        self.assertEqual(len(own), 1)
+        self.assertEqual(own[0].account_id, source_id)
+
+    def test_publication_with_deleted_source_account_stays_scheduled(self):
+        source_id = self._create_account("vanishing-account", "vanishing_master")
+        other_id = self._create_account("surviving-account", "surviving_master")
+        self.context.secrets._memory["threads_access_token"] = "test-token"
+        self.context.settings.set("demo_mode", False)
+        self._activate_only(source_id)
+        post, publication = self._schedule_due()
+
+        with self.context.db.session() as session:
+            session.delete(session.get(Account, source_id))
+        self._activate_only(other_id)
+        fake = _FakeAPI("wrong-account-deleted")
+
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            result = self.context.publishing.process_due(
+                now=utcnow() + timedelta(hours=1)
+            )
+
+        self.assertEqual(fake.calls, 0)
+        self.assertEqual(result["published"], 0)
+        stored = self._stored_publication(publication.id)
+        self.assertIsNone(stored.account_id)
+        self.assertEqual(stored.status, "scheduled")
+        self.assertEqual(self._stored_post(post.id).status, "scheduled")
+        self.assertEqual(self._own_posts_for("wrong-account-deleted"), [])
+
+    def test_uncertain_and_published_publications_are_untouched(self):
+        uncertain_post, uncertain_publication = self._schedule_due()
+        published_post, published_publication = self._schedule_due()
+        with self.context.db.session() as session:
+            session.get(Publication, uncertain_publication.id).status = "uncertain"
+            session.get(GeneratedPost, uncertain_post.id).status = "uncertain"
+            session.get(Publication, published_publication.id).status = "published"
+            session.get(GeneratedPost, published_post.id).status = "published"
+
+        fake = _FakeAPI("must-not-send")
+        with patch.object(self.context.accounts, "api", return_value=fake):
+            result = self.context.publishing.process_due(
+                now=utcnow() + timedelta(hours=1)
+            )
+
+        self.assertEqual(fake.calls, 0)
+        self.assertEqual(result["published"], 0)
+        self.assertEqual(self._stored_publication(uncertain_publication.id).status, "uncertain")
+        self.assertEqual(self._stored_post(uncertain_post.id).status, "uncertain")
+        self.assertEqual(self._stored_publication(published_publication.id).status, "published")
+        self.assertEqual(self._stored_post(published_post.id).status, "published")
+        self.assertEqual(self._own_posts_for("must-not-send"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
