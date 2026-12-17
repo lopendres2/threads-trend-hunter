@@ -202,6 +202,30 @@ class OAuthDialogFlowTests(unittest.TestCase):
         dialog.client_secret.setText("app-secret")
         return dialog
 
+    def test_form_fields_are_not_clipped_by_dialog_height(self):
+        from threads_trend_hunter.ui.theme import APP_QSS
+
+        previous = self.app.styleSheet()
+        self.app.setStyleSheet(APP_QSS)
+        dialog = self._dialog()
+        try:
+            dialog.show()
+            self.app.processEvents()
+            for field in (
+                dialog.client_id,
+                dialog.client_secret,
+                dialog.redirect_uri,
+                dialog.manual_uri,
+            ):
+                self.assertGreaterEqual(
+                    field.height(), field.sizeHint().height(), field.objectName()
+                )
+            self.assertGreaterEqual(dialog.minimumHeight(), 600)
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+            self.app.setStyleSheet(previous)
+
     def test_manual_authorize_url_without_local_server(self):
         dialog = self._dialog()
         url = dialog._prepare_manual_authorize()

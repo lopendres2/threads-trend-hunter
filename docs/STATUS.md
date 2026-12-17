@@ -2390,3 +2390,12 @@ API, OAuth и OpenAI не запускались, реальные секрет�
 - Проверить реальный refresh токена, истечение и права `threads_*`.
 - Проверить реальную публикацию на тестовом аккаунте и обработку `uncertain`
   без автоматического повтора.
+
+### 45.4. Исправление отображения полей в диалогах (2026-12-17)
+
+- В `OAuthDialog` и `ScheduleDialog` вложенный `QFormLayout` заменён на форму
+  внутри `QWidget`; для `OAuthDialog` зафиксирована минимальная высота по
+  `sizeHint()`. Поля ввода больше не сжимаются до ~21 px и текст не обрезается.
+- Добавлен регрессионный тест `test_form_fields_are_not_clipped_by_dialog_height`.
+- `tests.test_oauth_stability` + `tests.test_ui_smoke`: 32 теста, OK;
+  `compileall` и `git diff --check` — OK.

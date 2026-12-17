@@ -71,7 +71,10 @@ class ScheduleDialog(QDialog):
         )
         layout.addWidget(preview)
 
-        form = QFormLayout()
+        form_host = QWidget()
+        form = QFormLayout(form_host)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(10)
         self.datetime = QDateTimeEdit()
         self.datetime.setCalendarPopup(True)
         self.datetime.setDisplayFormat("dd.MM.yyyy HH:mm")
@@ -84,7 +87,7 @@ class ScheduleDialog(QDialog):
         )
         self.datetime.setDateTime(qdt if qdt.isValid() else QDateTime.currentDateTime())
         form.addRow("Дата и время:", self.datetime)
-        layout.addLayout(form)
+        layout.addWidget(form_host)
 
         self.manual = QCheckBox("Требовать ручное подтверждение в момент публикации")
         self.manual.setChecked(manual)
@@ -221,7 +224,9 @@ class OAuthDialog(QDialog):
         description.setWordWrap(True)
         layout.addWidget(description)
 
-        form = QFormLayout()
+        form_host = QWidget()
+        form = QFormLayout(form_host)
+        form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(10)
         self.client_id = QLineEdit()
         self.client_id.setPlaceholderText("Threads App ID")
@@ -235,7 +240,7 @@ class OAuthDialog(QDialog):
         form.addRow("Threads App ID:", self.client_id)
         form.addRow("App Secret:", self.client_secret)
         form.addRow("Redirect URI:", self.redirect_uri)
-        layout.addLayout(form)
+        layout.addWidget(form_host)
 
         scopes = QLabel("Запрашиваемые права: " + ", ".join(DEFAULT_SCOPES))
         scopes.setObjectName("small")
@@ -278,6 +283,10 @@ class OAuthDialog(QDialog):
         footer = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         footer.rejected.connect(self.reject)
         layout.addWidget(footer)
+        # Qt can show this dialog at minimumSizeHint (with word-wrapped labels
+        # at their narrowest height) and compress the form fields to ~20 px,
+        # clipping their text.  Keep the full height required by the content.
+        self.setMinimumHeight(self.sizeHint().height())
 
     # --------------------------------------------------------- worker lifecycle
     @staticmethod
