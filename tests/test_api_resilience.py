@@ -265,6 +265,58 @@ class WorkerMessageTests(unittest.TestCase):
         self.assertIn("Проверьте публикацию", messages[0])
         self.assertNotIn("Traceback", messages[0])
 
+    def test_worker_redacts_secret_from_plain_exception_and_log(self):
+        from threads_trend_hunter.ui.widgets import Worker
+
+        def fail():
+            raise ValueError(f"Ошибка с токеном {TOKEN}")
+
+        messages: list[str] = []
+        worker = Worker(fail, secret_values=(TOKEN,))
+        worker.signals.error.connect(messages.append)
+        with self.assertLogs("threads_trend_hunter.ui.worker", level="ERROR") as logs:
+            worker.run()
+
+        output = "\n".join(logs.output)
+        self.assertEqual(len(messages), 1)
+        self.assertNotIn(TOKEN, messages[0])
+        self.assertNotIn(TOKEN, output)
+        self.assertNotIn("Traceback", messages[0])
+        self.assertNotIn("Traceback", output)
+        self.assertIn("ValueError", output)
+        self.assertIn("Ошибка с токеном", messages[0])
+
+    def test_base_page_passes_current_secrets_to_worker(self):
+        from threads_trend_hunter.ui.widgets import AppSignals, BasePage
+
+        class _Store:
+            def __init__(self) -> None:
+                self.values = {
+                    "threads_access_token": TOKEN,
+                    "openai_api_key": "FAKE_OPENAI_KEY",
+                }
+
+            def get(self, name: str) -> str | None:
+                return self.values.get(name)
+
+        page = BasePage(SimpleNamespace(secrets=_Store()), AppSignals())
+        try:
+            expected = page._secret_values()
+            self.assertIn(TOKEN, expected)
+            self.assertIn("FAKE_OPENAI_KEY", expected)
+
+            with patch("threads_trend_hunter.ui.widgets.Worker") as worker_cls:
+                with patch(
+                    "threads_trend_hunter.ui.widgets.QThreadPool.globalInstance"
+                ):
+                    page.run_task(lambda: None)
+
+            self.assertEqual(
+                worker_cls.call_args.kwargs["secret_values"], expected
+            )
+        finally:
+            page.deleteLater()
+
 
 class RetryAfterParsingTests(unittest.TestCase):
     def test_invalid_value_is_ignored(self):

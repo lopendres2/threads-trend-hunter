@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable
+from typing import Callable, Iterable
 
 from PySide6.QtCore import QDate, QObject, QRectF, Qt, QThreadPool, QRunnable, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
@@ -29,6 +29,15 @@ from ..integrations.threads_api import (
 
 log = logging.getLogger("threads_trend_hunter.ui.worker")
 
+# Values that must never reach the UI or the log from a background task.
+# They are captured on the GUI thread when a Worker is created.
+_SECRET_NAMES = (
+    "threads_access_token",
+    "threads_refresh_token",
+    "threads_app_secret",
+    "openai_api_key",
+)
+
 ACCENT = QColor("#e07a5f")
 SAGE = QColor("#81b29a")
 GOLD = QColor("#e9c46a")
@@ -50,11 +59,18 @@ class WorkerSignals(QObject):
 
 
 class Worker(QRunnable):
-    def __init__(self, fn: Callable, *args, **kwargs) -> None:
+    def __init__(
+        self,
+        fn: Callable,
+        *args,
+        secret_values: Iterable[str] = (),
+        **kwargs,
+    ) -> None:
         super().__init__()
         self.fn = fn
         self.args = args
         self.kwargs = kwargs
+        self.secret_values = tuple(value for value in secret_values if value)
         self.signals = WorkerSignals()
         self.setAutoDelete(False)
 
@@ -69,7 +85,8 @@ class Worker(QRunnable):
             safe = redact_secrets(
                 describe_api_error(exc)
                 if isinstance(exc, ThreadsAPIError)
-                else (str(exc) or type(exc).__name__)
+                else (str(exc) or type(exc).__name__),
+                *self.secret_values,
             )
             log.error(
                 "Фоновая задача завершилась с ошибкой (%s): %s",
@@ -90,6 +107,21 @@ class BasePage(QWidget):
         self.signals = signals
         self._workers: list[Worker] = []
 
+    def _secret_values(self) -> tuple[str, ...]:
+        """Read current secrets on the GUI thread for Worker log redaction."""
+        store = getattr(self.context, "secrets", None)
+        if store is None:
+            return ()
+        values: list[str] = []
+        for name in _SECRET_NAMES:
+            try:
+                value = store.get(name)
+            except Exception:  # noqa: BLE001 - redaction must not break the UI
+                continue
+            if value:
+                values.append(value)
+        return tuple(values)
+
     def notify(self, message: str, tone: str = "info") -> None:
         self.signals.toast_message.emit(message, tone)
 
@@ -104,7 +136,7 @@ class BasePage(QWidget):
         on_error: Callable[[str], None] | None = None,
         on_done: Callable | None = None,
     ) -> None:
-        worker = Worker(fn)
+        worker = Worker(fn, secret_values=self._secret_values())
         self._workers.append(worker)
 
         def cleanup() -> None:

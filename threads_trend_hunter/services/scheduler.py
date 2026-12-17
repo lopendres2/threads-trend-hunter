@@ -19,6 +19,13 @@ from .trends import TrendService
 
 log = logging.getLogger("threads_trend_hunter.scheduler")
 
+_SECRET_NAMES = (
+    "openai_api_key",
+    "threads_access_token",
+    "threads_refresh_token",
+    "threads_app_secret",
+)
+
 
 class SchedulerService:
     def __init__(
@@ -41,9 +48,16 @@ class SchedulerService:
         self._started = False
 
     def _safe_error(self, exc: BaseException | str) -> str:
-        """Return a log-safe, actionable error string with the token redacted."""
-        token = self.accounts.secrets.get("threads_access_token") or ""
-        return redact_secrets(describe_api_error(exc), token)
+        """Return a log-safe, actionable error string with secrets redacted."""
+        values: list[str] = []
+        for name in _SECRET_NAMES:
+            try:
+                value = self.accounts.secrets.get(name)
+            except Exception:  # noqa: BLE001 - optional secret source
+                continue
+            if value:
+                values.append(str(value))
+        return redact_secrets(describe_api_error(exc), *values)
 
     def start(self) -> None:
         if self._started:
@@ -209,6 +223,13 @@ class SchedulerService:
         # what a refresh should try to recover.  Demo mode never calls Meta.
         if not self.accounts.has_token() or self.settings.get_bool("demo_mode", True):
             return
+        remaining = rate_limit_remaining(self.settings)
+        if remaining > 0:
+            log.info(
+                "Обновление токена приостановлено: лимит Threads API, осталось %.0f с",
+                remaining,
+            )
+            return
         try:
             payload = self.accounts.refresh_token()
             if payload:
@@ -220,4 +241,4 @@ class SchedulerService:
         try:
             self.backup.create(label="auto")
         except Exception as exc:  # noqa: BLE001
-            log.exception("Ошибка резервного копирования: %s", exc)
+            log.error("Ошибка резервного копирования: %s", self._safe_error(exc))

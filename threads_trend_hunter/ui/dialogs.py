@@ -35,6 +35,13 @@ from ..integrations.threads_api import ThreadsAPI, expiration_from_payload, reda
 from ..utils import as_utc, local_str, utcnow
 from .widgets import Badge, Worker
 
+_SECRET_NAMES = (
+    "openai_api_key",
+    "threads_access_token",
+    "threads_refresh_token",
+    "threads_app_secret",
+)
+
 
 class ScheduleDialog(QDialog):
     def __init__(
@@ -306,8 +313,35 @@ class OAuthDialog(QDialog):
         self._cancel_worker()
         self._states.reset()
 
-    def _start_worker(self, fn, *args) -> None:
-        worker = Worker(fn, *args)
+    def _secret_values(self, *extra: str) -> tuple[str, ...]:
+        values: list[str] = []
+        for name in _SECRET_NAMES:
+            try:
+                value = self.context.secrets.get(name)
+            except Exception:  # noqa: BLE001 - optional secret source
+                continue
+            if value:
+                values.append(str(value))
+        try:
+            field_secret = self.client_secret.text().strip()
+        except Exception:  # noqa: BLE001 - widget may be gone
+            field_secret = ""
+        if field_secret:
+            values.append(field_secret)
+        for value in extra:
+            if value:
+                values.append(str(value))
+        return tuple(dict.fromkeys(values))
+
+    def _redact(self, text: str, *extra: str) -> str:
+        return redact_secrets(text, *self._secret_values(*extra))
+
+    def _start_worker(
+        self, fn, *args, secret_values: tuple[str, ...] = ()
+    ) -> None:
+        worker = Worker(
+            fn, *args, secret_values=self._secret_values(*secret_values)
+        )
         self._worker = worker
         worker.signals.result.connect(self._success)
         worker.signals.error.connect(self._error)
@@ -398,7 +432,8 @@ class OAuthDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Порт занят",
-                f"Не удалось запустить локальный обработчик: {exc}. "
+                f"Не удалось запустить локальный обработчик: "
+                f"{self._redact(str(exc))}. "
                 "Закройте приложение, использующее порт 8765, или используйте "
                 "ручную авторизацию.",
             )
@@ -408,7 +443,13 @@ class OAuthDialog(QDialog):
         self.status.setObjectName("muted")
         self.status.setText("Браузер открыт. Завершите вход в Threads и разрешите доступ.")
         QDesktopServices.openUrl(QUrl(url))
-        self._start_worker(self._wait_and_exchange, client_id, secret, redirect_uri)
+        self._start_worker(
+            self._wait_and_exchange,
+            client_id,
+            secret,
+            redirect_uri,
+            secret_values=(secret,),
+        )
 
     def _wait_and_exchange(self, client_id: str, secret: str, redirect_uri: str) -> str:
         server = self._server
@@ -466,7 +507,14 @@ class OAuthDialog(QDialog):
         client_id, secret = credentials
         redirect_uri = self.redirect_uri.text().strip()
         self.manual_uri.clear()
-        self._start_worker(self._exchange, code, client_id, secret, redirect_uri)
+        self._start_worker(
+            self._exchange,
+            code,
+            client_id,
+            secret,
+            redirect_uri,
+            secret_values=(secret, code),
+        )
 
     def _success(self, _token: str) -> None:
         if self._torn_down:
@@ -485,7 +533,7 @@ class OAuthDialog(QDialog):
         if self._torn_down:
             return
         self._stop_server()
-        message = redact_secrets(message)
+        message = self._redact(message)
         self.status.setText(message)
         self.status.setObjectName("danger")
         QMessageBox.warning(self, "Не удалось подключить Threads", message)

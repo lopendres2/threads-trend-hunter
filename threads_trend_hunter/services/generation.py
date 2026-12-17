@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import delete as sql_delete
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import contains_eager
 
 from ..db import Database
 from ..models import Account, AccountAnalysis, GeneratedPost, Publication, TrendPost
@@ -29,6 +31,10 @@ VARIANT_STATUS_LABELS = {
     "cancelled": "Отменён",
     "uncertain": "Проверить в Threads",
 }
+
+# Only drafts and rejected variants are safe to remove from the library.
+DELETABLE_STATUSES = frozenset({"draft", "rejected"})
+LOCKED_EDIT_STATUSES = frozenset({"published", "publishing", "uncertain"})
 
 
 class GenerationService:
@@ -165,6 +171,54 @@ class GenerationService:
                 ).all()
             )
 
+    def library(
+        self,
+        *,
+        query: str = "",
+        status: str | None = None,
+        source: str | None = None,
+        limit: int = 200,
+    ) -> list[GeneratedPost]:
+        """Return ideas with their source trend and publication in one query."""
+        text = (query or "").strip()
+        limit = max(1, min(int(limit), 500))
+        with self.db.session() as session:
+            stmt = (
+                select(GeneratedPost)
+                .outerjoin(TrendPost, GeneratedPost.trend_post_id == TrendPost.id)
+                .outerjoin(
+                    Publication, Publication.generated_post_id == GeneratedPost.id
+                )
+                .options(
+                    contains_eager(GeneratedPost.trend),
+                    contains_eager(GeneratedPost.publication),
+                )
+            )
+            if text:
+                stmt = stmt.where(GeneratedPost.text.ilike(f"%{text}%"))
+            if status:
+                stmt = stmt.where(GeneratedPost.status == status)
+            if source:
+                stmt = stmt.where(GeneratedPost.source == source)
+            stmt = stmt.order_by(
+                GeneratedPost.updated_at.desc(), GeneratedPost.id.desc()
+            ).limit(limit)
+            return list(session.scalars(stmt).unique().all())
+
+    def library_counts(self) -> dict[str, int]:
+        """Return the number of ideas for every supported status plus the total."""
+        counts = {status: 0 for status in VARIANT_STATUS_LABELS}
+        with self.db.session() as session:
+            rows = session.execute(
+                select(GeneratedPost.status, func.count(GeneratedPost.id)).group_by(
+                    GeneratedPost.status
+                )
+            ).all()
+        for status, count in rows:
+            counts[str(status)] = int(count)
+        counts["total"] = sum(int(count) for _status, count in rows)
+        return counts
+
     def update_text(self, post_id: int, text: str, *, status: str | None = None) -> GeneratedPost:
         text = text.strip()
         if not text:
@@ -175,6 +229,13 @@ class GenerationService:
             post = session.get(GeneratedPost, post_id)
             if post is None:
                 raise ValueError("Вариант не найден.")
+            if post.status in {"published", "publishing"}:
+                raise ValueError("Опубликованный пост нельзя редактировать.")
+            if post.status == "uncertain":
+                raise ValueError(
+                    "Текст поста с неподтверждённой публикацией нельзя изменить: "
+                    "сначала проверьте результат в Threads."
+                )
             publication = session.scalar(
                 select(Publication).where(Publication.generated_post_id == post.id)
             )
@@ -189,15 +250,16 @@ class GenerationService:
                     "сначала проверьте результат в Threads."
                 )
             post.text = text
-            if publication is not None and publication.status in {
-                "scheduled",
-                "awaiting_approval",
-            }:
-                # Keep the queue in sync: editing a scheduled variant must not
-                # leave the old text in the publication record.
+            if publication is not None:
+                # Keep the publication record in sync for every editable
+                # linked publication (scheduled, awaiting, failed, cancelled)
+                # so a later reschedule cannot publish stale text.
                 publication.text = text
                 publication.updated_at = utcnow()
-                post.status = publication.status
+                if publication.status in {"scheduled", "awaiting_approval"}:
+                    post.status = publication.status
+                elif status:
+                    post.status = status
             elif status:
                 post.status = status
             post.updated_at = utcnow()
@@ -210,6 +272,17 @@ class GenerationService:
             post = session.get(GeneratedPost, post_id)
             if post is None:
                 raise ValueError("Вариант не найден.")
+            publication = session.scalar(
+                select(Publication).where(Publication.generated_post_id == post.id)
+            )
+            locked_statuses = LOCKED_EDIT_STATUSES
+            if (
+                post.status in locked_statuses
+                or (publication is not None and publication.status in locked_statuses)
+            ):
+                raise ValueError(
+                    "Нельзя изменить статус опубликованного или публикуемого поста."
+                )
             post.status = status
             post.updated_at = utcnow()
 
@@ -224,6 +297,13 @@ class GenerationService:
             publication = session.scalar(
                 select(Publication).where(Publication.generated_post_id == post.id)
             )
+            if post.status in LOCKED_EDIT_STATUSES or (
+                publication is not None
+                and publication.status in LOCKED_EDIT_STATUSES
+            ):
+                # A published/in-progress/uncertain publication must keep the
+                # post consistent; rejecting it cannot cancel a remote post.
+                return
             if publication is not None and publication.status in {
                 "scheduled",
                 "awaiting_approval",
@@ -255,6 +335,27 @@ class GenerationService:
             session.flush()
             session.expunge(copy)
             return copy
+
+    def delete(self, post_id: int) -> None:
+        """Delete a draft or rejected idea without touching publications or trends."""
+        with self.db.session() as session:
+            post = session.get(GeneratedPost, post_id)
+            if post is None:
+                raise ValueError("Идея не найдена.")
+            if post.status not in DELETABLE_STATUSES:
+                raise ValueError(
+                    "Удалить можно только черновик или отклонённую идею."
+                )
+            # Detach any linked publication explicitly: the relationship has a
+            # delete-orphan cascade, and the publication history must survive.
+            session.execute(
+                update(Publication)
+                .where(Publication.generated_post_id == post.id)
+                .values(generated_post_id=None)
+            )
+            session.execute(
+                sql_delete(GeneratedPost).where(GeneratedPost.id == post.id)
+            )
 
     def counts(self) -> dict[str, int]:
         from sqlalchemy import func

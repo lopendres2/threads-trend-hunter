@@ -207,6 +207,45 @@ class AccountService:
                 query.order_by(AccountAnalysis.created_at.desc()).limit(1)
             ).first()
 
+    def suggest_search_queries(
+        self, ai: AIService, *, limit: int = 10
+    ) -> dict[str, Any]:
+        """Suggest search queries from the active account without changing settings."""
+        active = self.active_account()
+        profile: dict[str, Any] = {}
+        posts: list[OwnPost] = []
+        analysis: AccountAnalysis | None = None
+        if active is not None:
+            with self.db.session() as session:
+                account = session.get(Account, active.id)
+                if account is not None:
+                    profile = {
+                        "id": account.threads_user_id,
+                        "username": account.username,
+                        "name": account.name,
+                        "threads_biography": account.biography,
+                        "followers_count": account.followers_count,
+                    }
+                    posts = list(
+                        session.scalars(
+                            select(OwnPost)
+                            .where(OwnPost.account_id == account.id)
+                            .order_by(OwnPost.published_at.desc())
+                            .limit(40)
+                        ).all()
+                    )
+                    analysis = session.scalars(
+                        select(AccountAnalysis)
+                        .where(AccountAnalysis.account_id == account.id)
+                        .order_by(AccountAnalysis.created_at.desc())
+                        .limit(1)
+                    ).first()
+                    for item in posts:
+                        session.expunge(item)
+                    if analysis is not None:
+                        session.expunge(analysis)
+        return ai.suggest_search_queries(profile, posts, analysis, limit=limit)
+
     # ------------------------------------------------------------------ demo
     def ensure_demo_account(self) -> Account:
         with self.db.session() as session:
@@ -584,6 +623,7 @@ class AccountService:
             )
             if db_account is None:
                 raise RuntimeError("Аккаунт не найден.")
+            account_id = db_account.id
             profile = {
                 "id": db_account.threads_user_id,
                 "username": db_account.username,
@@ -591,15 +631,26 @@ class AccountService:
                 "threads_biography": db_account.biography,
                 "followers_count": db_account.followers_count,
             }
-            posts = session.scalars(
-                select(OwnPost)
-                .where(OwnPost.account_id == db_account.id)
-                .order_by(OwnPost.published_at.desc())
-                .limit(40)
-            ).all()
-            data = ai.analyze_account(profile, list(posts))
+            posts = list(
+                session.scalars(
+                    select(OwnPost)
+                    .where(OwnPost.account_id == account_id)
+                    .order_by(OwnPost.published_at.desc())
+                    .limit(40)
+                ).all()
+            )
+            for post in posts:
+                session.expunge(post)
+        # Close the read transaction before the external AI call.  The
+        # detached snapshots above contain everything the prompt needs.
+        data = ai.analyze_account(profile, posts)
+        with self.db.session() as session:
+            if session.get(Account, account_id) is None:
+                # The account disappeared while the AI request was running;
+                # keep the analysis without a dangling foreign key.
+                account_id = None
             analysis = AccountAnalysis(
-                account_id=db_account.id,
+                account_id=account_id,
                 topics=data.get("topics", []),
                 audience=data.get("audience", ""),
                 tone=data.get("tone", ""),
@@ -613,6 +664,7 @@ class AccountService:
             )
             session.add(analysis)
             session.flush()
+            session.expunge(analysis)
             return analysis
 
     # ---------------------------------------------------------------- helpers

@@ -147,6 +147,7 @@ class GeneratorPage(BasePage):
             limit=60,
             period_hours=GENERATOR_PERIOD_HOURS,
             min_relevance=GENERATOR_MIN_RELEVANCE,
+            include_demo=self.context.settings.get_bool("demo_mode", True),
         )
         current = select_id or self.trend_combo.currentData()
         self.trend_combo.blockSignals(True)

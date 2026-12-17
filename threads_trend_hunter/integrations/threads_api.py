@@ -687,7 +687,8 @@ class ThreadsAPI:
                 return status
             if status in {"ERROR", "EXPIRED"}:
                 raise ThreadsAPIError(
-                    payload.get("error_message") or f"Контейнер публикации: {status}"
+                    payload.get("error_message") or f"Контейнер публикации: {status}",
+                    secrets=(self.access_token,),
                 )
             time.sleep(delay)
         return status

@@ -6,8 +6,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from threads_trend_hunter.context import create_context
 from threads_trend_hunter.integrations.oauth import (
@@ -353,6 +354,46 @@ class OAuthDialogFlowTests(unittest.TestCase):
             time.sleep(0.4)
             self.app.processEvents()
             self.assertEqual(success.call_count, 1)
+        dialog.deleteLater()
+
+    def test_oauth_worker_receives_exact_app_secret(self):
+        dialog = self._dialog()
+        captured = {}
+
+        class _FakeWorker:
+            def __init__(self, fn, *args, **kwargs):
+                captured["worker"] = self
+                self.fn = fn
+                self.args = args
+                self.secret_values = kwargs.get("secret_values", ())
+                self.signals = SimpleNamespace(
+                    result=Mock(), error=Mock(), done=Mock()
+                )
+
+        with patch("threads_trend_hunter.ui.dialogs.Worker", _FakeWorker), patch(
+            "threads_trend_hunter.ui.dialogs.QThreadPool.globalInstance"
+        ):
+            dialog._start_worker(
+                lambda: None, secret_values=("FAKE_OAUTH_SECRET_123",)
+            )
+
+        secret_values = captured["worker"].secret_values
+        self.assertIn("FAKE_OAUTH_SECRET_123", secret_values)
+        self.assertIn("app-secret", secret_values)
+        dialog.deleteLater()
+
+    def test_oauth_error_redacts_exact_app_secret(self):
+        dialog = self._dialog()
+        secret = "app-secret"
+
+        with patch.object(dialog, "_stop_server"), patch(
+            "threads_trend_hunter.ui.dialogs.QMessageBox.warning"
+        ) as warning:
+            dialog._error(f"OAuth failed with {secret}")
+
+        self.assertNotIn(secret, dialog.status.text())
+        self.assertIn("***", dialog.status.text())
+        self.assertNotIn(secret, str(warning.call_args))
         dialog.deleteLater()
 
 

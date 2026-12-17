@@ -288,6 +288,27 @@ class TrendService:
                 )
 
     # --------------------------------------------------------------- queries
+    def set_keywords(self, queries: list[str]) -> list[str]:
+        """Apply explicitly confirmed search queries (max 20, deduplicated)."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in queries or []:
+            text = " ".join(str(raw or "").strip().split())
+            if not text:
+                continue
+            text = text[:120].strip()
+            key = text.casefold()
+            if not text or key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(text)
+            if len(cleaned) >= 20:
+                break
+        if not cleaned:
+            raise ValueError("Добавьте хотя бы один поисковый запрос.")
+        self.settings.set("keywords", cleaned)
+        return cleaned
+
     def list_trends(
         self,
         *,
@@ -300,6 +321,7 @@ class TrendService:
         include_hidden: bool = False,
         saved_only: bool = False,
         min_relevance: float | None = None,
+        include_demo: bool = True,
     ) -> list[TrendPost]:
         with self.db.session() as session:
             stmt = select(TrendPost)
@@ -315,6 +337,8 @@ class TrendService:
                 stmt = stmt.where(TrendPost.topic == topic)
             if source and source != "all":
                 stmt = stmt.where(TrendPost.source == source)
+            elif not include_demo:
+                stmt = stmt.where(TrendPost.source != "demo")
             if query:
                 pattern = f"%{query.strip()}%"
                 stmt = stmt.where(

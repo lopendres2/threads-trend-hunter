@@ -7,14 +7,17 @@ import logging
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -251,6 +254,61 @@ class SettingsPage(BasePage):
         self.parser_enabled = QCheckBox("Автоматический сбор по расписанию")
         form.addRow("", self.parser_enabled)
         layout.addWidget(params)
+
+        suggestions = QGroupBox("Автоподбор поисковых запросов")
+        suggestions_layout = QVBoxLayout(suggestions)
+        suggestions_hint = QLabel(
+            "Запросы формируются по темам и содержанию публикаций, интересам "
+            "аудитории, смежным тематикам и лексике аккаунта. Текущие поисковые "
+            "запросы не изменятся, пока вы не выберете нужные и не нажмёте "
+            "«Применить выбранные» с подтверждением."
+        )
+        suggestions_hint.setObjectName("small")
+        suggestions_hint.setWordWrap(True)
+        suggestions_layout.addWidget(suggestions_hint)
+        suggest_row = QHBoxLayout()
+        self.suggest_button = QPushButton("Предложить запросы")
+        self.suggest_button.setObjectName("secondary")
+        self.suggest_button.clicked.connect(self._suggest_queries)
+        suggest_row.addWidget(self.suggest_button)
+        suggest_row.addStretch()
+        suggestions_layout.addLayout(suggest_row)
+        self.suggestion_status = QLabel(
+            "Текущие запросы не изменяются до подтверждения."
+        )
+        self.suggestion_status.setObjectName("small")
+        self.suggestion_status.setWordWrap(True)
+        suggestions_layout.addWidget(self.suggestion_status)
+        self.query_suggestions = QListWidget()
+        self.query_suggestions.setMinimumHeight(140)
+        self.query_suggestions.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.query_suggestions.itemChanged.connect(self._update_suggestion_buttons)
+        self.query_suggestions.itemSelectionChanged.connect(
+            self._update_suggestion_buttons
+        )
+        self.query_suggestions.itemDoubleClicked.connect(
+            lambda _item: self._edit_suggestion()
+        )
+        suggestions_layout.addWidget(self.query_suggestions)
+        suggestion_actions = QHBoxLayout()
+        self.edit_suggestion_button = QPushButton("Редактировать")
+        self.edit_suggestion_button.setObjectName("secondary")
+        self.edit_suggestion_button.clicked.connect(self._edit_suggestion)
+        suggestion_actions.addWidget(self.edit_suggestion_button)
+        self.delete_suggestions_button = QPushButton("Удалить выбранное")
+        self.delete_suggestions_button.setObjectName("ghost")
+        self.delete_suggestions_button.clicked.connect(self._delete_suggestions)
+        suggestion_actions.addWidget(self.delete_suggestions_button)
+        self.apply_suggestions_button = QPushButton("Применить выбранные")
+        self.apply_suggestions_button.setObjectName("primary")
+        self.apply_suggestions_button.clicked.connect(self._apply_suggestions)
+        suggestion_actions.addWidget(self.apply_suggestions_button)
+        suggestion_actions.addStretch()
+        suggestions_layout.addLayout(suggestion_actions)
+        self._update_suggestion_buttons()
+        layout.addWidget(suggestions)
 
         row = QHBoxLayout()
         save = QPushButton("Сохранить настройки")
@@ -630,6 +688,136 @@ class SettingsPage(BasePage):
         )
         self.context.scheduler.reschedule_parser(self.parser_interval.value())
         self.notify("Настройки сбора сохранены.", "success")
+
+    def _suggest_queries(self) -> None:
+        self.notify("Подбираю поисковые запросы…")
+        self.suggest_button.setEnabled(False)
+
+        def done(result) -> None:
+            self.suggest_button.setEnabled(True)
+            self._on_suggestions(result)
+
+        def failed(message: str) -> None:
+            self.suggest_button.setEnabled(True)
+            self.show_error(message, "Подбор поисковых запросов")
+
+        self.run_task(
+            lambda: self.context.accounts.suggest_search_queries(self.context.ai),
+            done,
+            on_error=failed,
+        )
+
+    def _on_suggestions(self, result) -> None:
+        queries = [
+            " ".join(str(query or "").split()).strip()[:120]
+            for query in (result.get("queries", []) if isinstance(result, dict) else [])
+        ]
+        queries = [query for query in queries if query]
+        source = result.get("source", "heuristic") if isinstance(result, dict) else "heuristic"
+        language = result.get("language", "ru") if isinstance(result, dict) else "ru"
+        error = result.get("_error") if isinstance(result, dict) else None
+        source_label = "AI" if source == "ai" else "локальный подбор"
+        language_label = "русский" if language == "ru" else "English"
+        self.query_suggestions.blockSignals(True)
+        self.query_suggestions.clear()
+        for query in queries:
+            item = QListWidgetItem(query)
+            item.setFlags(
+                item.flags()
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsEditable
+            )
+            item.setCheckState(Qt.CheckState.Checked)
+            self.query_suggestions.addItem(item)
+        self.query_suggestions.blockSignals(False)
+        status = (
+            f"Предложено запросов: {len(queries)} · источник: {source_label} · "
+            f"язык: {language_label}. Текущие запросы не изменены."
+        )
+        if error:
+            status += " AI недоступен, использован локальный подбор."
+        self.suggestion_status.setText(status)
+        self._update_suggestion_buttons()
+
+    def _edit_suggestion(self) -> None:
+        item = self.query_suggestions.currentItem()
+        if item is None:
+            selected = self.query_suggestions.selectedItems()
+            item = selected[0] if selected else None
+        if item is None:
+            return
+        text, accepted = QInputDialog.getText(
+            self,
+            "Редактировать запрос",
+            "Поисковый запрос:",
+            text=item.text(),
+        )
+        if not accepted:
+            return
+        updated = " ".join(str(text or "").split()).strip()[:120]
+        if not updated:
+            return
+        item.setText(updated)
+        self._update_suggestion_buttons()
+
+    def _delete_suggestions(self) -> None:
+        selected = self.query_suggestions.selectedItems()
+        if not selected:
+            return
+        for item in selected:
+            row = self.query_suggestions.row(item)
+            if row >= 0:
+                self.query_suggestions.takeItem(row)
+        self._update_suggestion_buttons()
+
+    def _apply_suggestions(self) -> None:
+        selected: list[str] = []
+        for index in range(self.query_suggestions.count()):
+            item = self.query_suggestions.item(index)
+            if item.checkState() == Qt.CheckState.Checked:
+                text = " ".join(item.text().split()).strip()[:120]
+                if text:
+                    selected.append(text)
+        if not selected:
+            QMessageBox.information(
+                self,
+                "Нет выбранных запросов",
+                "Отметьте хотя бы один запрос для применения.",
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "Применить поисковые запросы?",
+            f"Заменить текущие поисковые запросы выбранными ({len(selected)})? "
+            "Изменение вступит в силу только после подтверждения.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            saved = self.context.trends.set_keywords(selected)
+        except Exception as exc:  # noqa: BLE001
+            self.show_error(str(exc), "Применение поисковых запросов")
+            return
+        self.keywords_edit.setPlainText("\n".join(saved))
+        self.suggestion_status.setText(
+            f"Применено поисковых запросов: {len(saved)}. Список предложений сохранён."
+        )
+        self.notify(f"Применено поисковых запросов: {len(saved)}.", "success")
+        self.signals.data_changed.emit()
+
+    def _update_suggestion_buttons(self) -> None:
+        if not hasattr(self, "edit_suggestion_button"):
+            return
+        has_selection = bool(self.query_suggestions.selectedItems())
+        self.edit_suggestion_button.setEnabled(has_selection)
+        self.delete_suggestions_button.setEnabled(has_selection)
+        checked = any(
+            self.query_suggestions.item(index).checkState() == Qt.CheckState.Checked
+            for index in range(self.query_suggestions.count())
+        )
+        self.apply_suggestions_button.setEnabled(checked)
 
     def _collect(self) -> None:
         self.notify("Запускаю сбор…")

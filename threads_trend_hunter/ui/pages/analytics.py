@@ -27,6 +27,7 @@ from ..widgets import (
     BarList,
     BasePage,
     Card,
+    DemoBanner,
     EmptyState,
     PageHeader,
     SectionHeader,
@@ -68,6 +69,117 @@ class AnalyticsPage(BasePage):
         export.clicked.connect(self._export)
         header.add_action(export)
         layout.addWidget(header)
+
+        self.demo_banner = DemoBanner(
+            "Демо-режим: найденные тренды, идеи и результаты публикаций "
+            "синтетические. Подключите Threads API в настройках, чтобы видеть "
+            "реальные данные."
+        )
+        self.demo_banner.setVisible(False)
+        layout.addWidget(self.demo_banner)
+
+        trend_card = Card(accent=True)
+        trend_layout = QVBoxLayout(trend_card)
+        trend_layout.setContentsMargins(18, 15, 18, 15)
+        trend_layout.setSpacing(10)
+        trend_layout.addWidget(
+            SectionHeader(
+                "Эффективность трендов",
+                "Найденный тренд → сгенерированная идея → опубликованный пост",
+            )
+        )
+        trend_stats = QHBoxLayout()
+        trend_stats.setSpacing(11)
+        self.found_card = StatCard(
+            "Трендов найдено", "—", "за период", accent="sage"
+        )
+        self.ideas_generated_card = StatCard(
+            "Идей создано", "—", "за период", accent="gold"
+        )
+        self.published_card = StatCard(
+            "Опубликовано", "—", "постов из идей", accent="accent"
+        )
+        self.trend_views_card = StatCard(
+            "Просмотры", "—", "по публикациям", accent="blue"
+        )
+        self.trend_interactions_card = StatCard(
+            "Вовлечение", "—", "лайки, ответы, репосты, цитаты", accent="sage"
+        )
+        for card in (
+            self.found_card,
+            self.ideas_generated_card,
+            self.published_card,
+            self.trend_views_card,
+            self.trend_interactions_card,
+        ):
+            trend_stats.addWidget(card, 1)
+        trend_layout.addLayout(trend_stats)
+        self.trend_conversion = QLabel("—")
+        self.trend_conversion.setObjectName("muted")
+        self.trend_conversion.setWordWrap(True)
+        trend_layout.addWidget(self.trend_conversion)
+
+        trend_charts = QHBoxLayout()
+        trend_charts.setSpacing(14)
+        trend_topic_card = Card()
+        trend_topic_layout = QVBoxLayout(trend_topic_card)
+        trend_topic_layout.setContentsMargins(16, 13, 16, 13)
+        trend_topic_layout.addWidget(
+            SectionHeader(
+                "Темы публикаций",
+                "Среднее вовлечение по постам с метриками",
+            )
+        )
+        self.trend_topic_chart = BarList()
+        trend_topic_layout.addWidget(self.trend_topic_chart)
+        trend_charts.addWidget(trend_topic_card, 1)
+
+        trend_format_card = Card()
+        trend_format_layout = QVBoxLayout(trend_format_card)
+        trend_format_layout.setContentsMargins(16, 13, 16, 13)
+        trend_format_layout.addWidget(
+            SectionHeader(
+                "Форматы публикаций",
+                "Что лучше сработало у опубликованных идей",
+            )
+        )
+        self.trend_format_chart = BarList()
+        trend_format_layout.addWidget(self.trend_format_chart)
+        trend_charts.addWidget(trend_format_card, 1)
+        trend_layout.addLayout(trend_charts)
+
+        trend_layout.addWidget(
+            SectionHeader(
+                "Топ трендов по результатам",
+                "Учитываются только опубликованные посты за выбранный период",
+            )
+        )
+        self.trend_table = QTableWidget(0, 6)
+        self.trend_table.setHorizontalHeaderLabels(
+            ["ТРЕНД", "ТЕМА", "ИДЕИ", "ПУБЛИКАЦИИ", "ПРОСМОТРЫ", "ВОВЛЕЧЕНИЕ"]
+        )
+        self.trend_table.verticalHeader().setVisible(False)
+        self.trend_table.verticalHeader().setDefaultSectionSize(42)
+        self.trend_table.setShowGrid(False)
+        self.trend_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.trend_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        trend_header = self.trend_table.horizontalHeader()
+        for index in (1, 2, 3, 4, 5):
+            trend_header.setSectionResizeMode(
+                index, QHeaderView.ResizeMode.ResizeToContents
+            )
+        trend_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        trend_layout.addWidget(self.trend_table)
+        self.trend_empty = EmptyState(
+            "Пока нет публикаций из трендов",
+            "Сгенерируйте идею из тренда и опубликуйте её: здесь появится "
+            "связка тренд → идея → результат.",
+        )
+        self.trend_empty.setVisible(False)
+        trend_layout.addWidget(self.trend_empty)
+        layout.addWidget(trend_card)
 
         stats = QHBoxLayout()
         stats.setSpacing(11)
@@ -165,9 +277,12 @@ class AnalyticsPage(BasePage):
         days = int(self.period.currentData() or 30)
         try:
             data = self.context.analytics.overview(days)
+            trend_data = self.context.analytics.trend_effectiveness(days)
         except Exception as exc:  # noqa: BLE001
             self.notify(f"Не удалось рассчитать аналитику: {exc}", "danger")
             return
+        self.demo_banner.setVisible(bool(trend_data.get("demo_mode")))
+        self._render_trends(trend_data)
         summary = data["summary"]
         delta = data["delta"]
         self.posts_card.set_value(str(summary["posts"]), _delta_hint(delta.get("posts")))
@@ -191,12 +306,118 @@ class AnalyticsPage(BasePage):
         else:
             self.time_value.setText("—")
             self.time_hint.setText("Недостаточно данных для расчёта.")
-        analysis = self.context.accounts.latest_analysis()
+        account = data.get("account")
+        analysis = self.context.accounts.latest_analysis(
+            account.id if account is not None else None
+        )
         if analysis:
             self.analysis_text.setText(analysis.summary or analysis.tone or "—")
         else:
             self.analysis_text.setText("Запустите AI-анализ аккаунта на Dashboard.")
         self._fill_table(data["top_posts"])
+
+    def _render_trends(self, data: dict) -> None:
+        summary = data["summary"]
+        conversion = data["conversion"]
+        self.found_card.set_value(
+            str(summary["trends_found"]),
+            f"с идеями: {conversion['trends_with_ideas']} · "
+            f"с публикациями: {conversion['trends_with_publications']}",
+        )
+        self.ideas_generated_card.set_value(
+            str(summary["ideas_generated"]),
+            "тренд → идея: "
+            f"{_pct_text(conversion.get('trend_to_idea'))}",
+        )
+        self.published_card.set_value(
+            str(summary["posts_published"]),
+            "идея → публикация: "
+            f"{_pct_text(conversion.get('idea_to_publication'))}",
+        )
+        self.trend_views_card.set_value(
+            _metric_value(summary.get("views")),
+            _metrics_hint(summary, "views", summary["posts_published"]),
+        )
+        self.trend_interactions_card.set_value(
+            _metric_value(summary.get("interactions")),
+            _metrics_hint(
+                summary, "interactions", summary["posts_published"]
+            ),
+        )
+        self.trend_conversion.setText(
+            "Конверсия за период: тренд → идея "
+            f"{_pct_text(conversion.get('trend_to_idea'))} · "
+            "идея → публикация "
+            f"{_pct_text(conversion.get('idea_to_publication'))} · "
+            "тренд → публикация "
+            f"{_pct_text(conversion.get('trend_to_publication'))}. "
+            f"Опубликовано идей: {conversion['ideas_with_publications']} из "
+            f"{summary['ideas_generated']}."
+        )
+
+        topic_rows = [
+            {
+                "label": TOPIC_LABELS.get(row["label"], row["label"]),
+                "avg_interactions": row["avg_interactions"],
+            }
+            for row in data.get("topics", [])
+            if row.get("avg_interactions") is not None
+        ]
+        self.trend_topic_chart.set_rows(
+            topic_rows, value_key="avg_interactions", label_key="label"
+        )
+        format_rows = [
+            {
+                "label": row["label"],
+                "avg_interactions": row["avg_interactions"],
+            }
+            for row in data.get("formats", [])
+            if row.get("avg_interactions") is not None
+        ]
+        self.trend_format_chart.set_rows(
+            format_rows, value_key="avg_interactions", label_key="label"
+        )
+        self._fill_trend_table(data.get("top_trends", []))
+
+    def _fill_trend_table(self, trends) -> None:
+        self.trend_table.setRowCount(0)
+        self.trend_empty.setVisible(not trends)
+        self.trend_table.setVisible(bool(trends))
+        for row, item in enumerate(trends):
+            self.trend_table.insertRow(row)
+            text_value = " ".join((item.get("text") or "").split())
+            if item.get("is_demo"):
+                text_value = f"[DEMO] {text_value}"
+            text_item = QTableWidgetItem(text_value)
+            text_item.setToolTip(item.get("text") or "")
+            self.trend_table.setItem(row, 0, text_item)
+            self.trend_table.setItem(
+                row,
+                1,
+                QTableWidgetItem(
+                    item.get("topic_label") or item.get("topic") or "—"
+                ),
+            )
+            self.trend_table.setItem(
+                row, 2, QTableWidgetItem(str(item.get("ideas", 0)))
+            )
+            self.trend_table.setItem(
+                row,
+                3,
+                QTableWidgetItem(str(item.get("publications", 0))),
+            )
+            self.trend_table.setItem(
+                row,
+                4,
+                QTableWidgetItem(_metric_value(item.get("views"))),
+            )
+            self.trend_table.setItem(
+                row,
+                5,
+                QTableWidgetItem(
+                    _metric_value(item.get("interactions"))
+                ),
+            )
 
     def _fill_table(self, posts) -> None:
         self.table.setRowCount(0)
@@ -253,3 +474,28 @@ def _delta_hint(value: float | None) -> str:
         return "нет сравнения"
     arrow = "↑" if value >= 0 else "↓"
     return f"{arrow} {abs(value):.1f}% к прошлому периоду"
+
+
+def _metric_value(value) -> str:
+    if value is None:
+        return "—"
+    return format_count(value)
+
+
+def _metrics_hint(summary: dict, key: str, publications: int) -> str:
+    if not publications:
+        return "нет публикаций за период"
+    total = summary.get("posts_with_metrics", 0)
+    if key == "views":
+        known = summary.get("views_posts", 0)
+    else:
+        known = summary.get("interactions_posts", 0)
+    if summary.get(key) is None or not known:
+        return "метрики недоступны"
+    if known < publications or total < publications:
+        return f"есть по {known} из {publications} публикаций"
+    return "по всем публикациям"
+
+
+def _pct_text(value: float | None) -> str:
+    return "—" if value is None else f"{value:.1f}%"

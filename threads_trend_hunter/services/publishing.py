@@ -87,44 +87,53 @@ class PublishingService:
         scheduled_at = as_utc(scheduled_at)
         if scheduled_at is None:
             raise ValueError("Не указана дата публикации.")
-        with self.db.session() as session:
-            post = session.get(GeneratedPost, generated_post_id)
-            if post is None:
-                raise ValueError("Пост для публикации не найден.")
-            if post.status == "rejected":
-                raise ValueError("Отклонённый пост нельзя запланировать.")
-            text = validate_threads_text(post.text)
-            trend = session.get(TrendPost, post.trend_post_id) if post.trend_post_id else None
-            manual = (
-                self.settings.get_bool("require_manual_approval", True)
-                if requires_manual_approval is None
-                else requires_manual_approval
-            )
-            publication = session.scalar(
-                select(Publication).where(Publication.generated_post_id == post.id)
-            )
-            if publication is None:
-                publication = Publication(generated_post_id=post.id)
-                session.add(publication)
-            else:
-                self._reject_uncertain(publication)
-                if publication.status == "published":
+        with self._lock:
+            with self.db.session() as session:
+                post = session.get(GeneratedPost, generated_post_id)
+                if post is None:
+                    raise ValueError("Пост для публикации не найден.")
+                if post.status == "rejected":
+                    raise ValueError("Отклонённый пост нельзя запланировать.")
+                if post.status == "published":
                     raise ValueError("Этот вариант уже опубликован.")
-            publication.account_id = post.account_id
-            publication.text = text
-            publication.topic = trend.topic if trend else classify_topic(text)
-            publication.format = classify_format(text)
-            publication.status = "scheduled"
-            publication.scheduled_at = scheduled_at
-            publication.requires_manual_approval = manual
-            publication.source = "demo" if self.settings.get_bool("demo_mode", True) else "threads_api"
-            publication.attempts = 0
-            publication.last_error = ""
-            post.status = "scheduled"
-            post.updated_at = utcnow()
-            session.flush()
-            session.expunge(publication)
-            return publication
+                if post.status == "publishing":
+                    raise ValueError("Публикация уже выполняется.")
+                if post.status == "uncertain":
+                    raise ValueError(UNCERTAIN_PUBLICATION_HINT)
+                text = validate_threads_text(post.text)
+                trend = session.get(TrendPost, post.trend_post_id) if post.trend_post_id else None
+                manual = (
+                    self.settings.get_bool("require_manual_approval", True)
+                    if requires_manual_approval is None
+                    else requires_manual_approval
+                )
+                publication = session.scalar(
+                    select(Publication).where(Publication.generated_post_id == post.id)
+                )
+                if publication is None:
+                    publication = Publication(generated_post_id=post.id)
+                    session.add(publication)
+                else:
+                    self._reject_uncertain(publication)
+                    if publication.status == "published":
+                        raise ValueError("Этот вариант уже опубликован.")
+                    if publication.status == "publishing":
+                        raise ValueError("Публикация уже выполняется.")
+                publication.account_id = post.account_id
+                publication.text = text
+                publication.topic = trend.topic if trend else classify_topic(text)
+                publication.format = classify_format(text)
+                publication.status = "scheduled"
+                publication.scheduled_at = scheduled_at
+                publication.requires_manual_approval = manual
+                publication.source = "demo" if self.settings.get_bool("demo_mode", True) else "threads_api"
+                publication.attempts = 0
+                publication.last_error = ""
+                post.status = "scheduled"
+                post.updated_at = utcnow()
+                session.flush()
+                session.expunge(publication)
+                return publication
 
     def publish_now(self, generated_post_id: int) -> Publication:
         with self.db.session() as session:
@@ -153,10 +162,16 @@ class PublishingService:
                     raise ValueError("Публикация уже выполнена.")
                 if publication.status == "publishing":
                     raise ValueError("Публикация уже выполняется.")
+                linked_post = None
+                previous_post_status: str | None = None
                 if publication.generated_post_id:
-                    post = session.get(GeneratedPost, publication.generated_post_id)
-                    if post is not None and post.status == "rejected":
-                        raise ValueError("Отклонённый пост нельзя опубликовать.")
+                    linked_post = session.get(
+                        GeneratedPost, publication.generated_post_id
+                    )
+                    if linked_post is not None:
+                        if linked_post.status == "rejected":
+                            raise ValueError("Отклонённый пост нельзя опубликовать.")
+                        previous_post_status = linked_post.status
                 text = publication.text
                 source = publication.source
                 account_id = publication.account_id
@@ -176,6 +191,9 @@ class PublishingService:
                 publication.status = "publishing"
                 publication.attempts = previous_attempts + 1
                 publication.last_error = ""
+                if linked_post is not None:
+                    linked_post.status = "publishing"
+                    linked_post.updated_at = utcnow()
             published_locally = False
             try:
                 expected_source = "demo" if demo_mode else "threads_api"
@@ -264,6 +282,13 @@ class PublishingService:
                             publication.status = "scheduled"
                             publication.attempts = previous_attempts
                             publication.last_error = safe_error[:2000]
+                            if publication.generated_post_id:
+                                post = session.get(
+                                    GeneratedPost, publication.generated_post_id
+                                )
+                                if post:
+                                    post.status = previous_post_status or "scheduled"
+                                    post.updated_at = utcnow()
                         elif uncertain:
                             # The POST may have created a post in Threads, or
                             # Threads succeeded but the local OwnPost save
@@ -518,20 +543,37 @@ class PublishingService:
                 raise ValueError("Опубликованный пост нельзя перенести.")
             if publication.status == "publishing":
                 raise ValueError("Публикация выполняется.")
+            post = None
             if publication.generated_post_id:
                 post = session.get(GeneratedPost, publication.generated_post_id)
-                if post is not None and post.status == "rejected":
-                    raise ValueError("Отклонённый пост нельзя перенести.")
+                if post is not None:
+                    if post.status == "rejected":
+                        raise ValueError("Отклонённый пост нельзя перенести.")
+                    if post.status == "published":
+                        raise ValueError("Опубликованный пост нельзя перенести.")
+                    if post.status == "publishing":
+                        raise ValueError("Публикация выполняется.")
+                    if post.status == "uncertain":
+                        raise ValueError(UNCERTAIN_PUBLICATION_HINT)
             publication.status = "scheduled"
             publication.scheduled_at = scheduled_at
             publication.source = (
                 "demo" if self.settings.get_bool("demo_mode", True) else "threads_api"
             )
             publication.last_error = ""
-            if publication.generated_post_id:
-                post = session.get(GeneratedPost, publication.generated_post_id)
-                if post:
-                    post.status = "scheduled"
+            if post is not None:
+                # Pick up edits made in the library/generator while the
+                # publication was failed or cancelled.
+                text = validate_threads_text(post.text)
+                trend = (
+                    session.get(TrendPost, post.trend_post_id)
+                    if post.trend_post_id
+                    else None
+                )
+                publication.text = text
+                publication.topic = trend.topic if trend else classify_topic(text)
+                publication.format = classify_format(text)
+                post.status = "scheduled"
             session.flush()
             session.expunge(publication)
             return publication

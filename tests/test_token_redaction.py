@@ -163,6 +163,22 @@ class ThreadsAPIErrorRedactionTests(unittest.TestCase):
         self.assertNotIn(ACCESS, str(caught.exception.payload))
         self.assertNotIn(REFRESH, str(caught.exception.payload))
 
+    def test_wait_for_container_error_redacts_access_token(self):
+        api = ThreadsAPI(ACCESS, "1")
+        payload = {
+            "status": "ERROR",
+            "error_message": f"container failed for token {ACCESS}",
+        }
+
+        with patch.object(api, "_get", return_value=payload):
+            with self.assertRaises(ThreadsAPIError) as caught:
+                api.wait_for_container("container-1", attempts=1, delay=0)
+
+        message = str(caught.exception)
+        self.assertNotIn(ACCESS, message)
+        self.assertIn("container failed", message)
+        self.assertIn("***", message)
+
     def test_exchange_code_error_redacts_code_and_secret(self):
         url = f"/oauth/access_token?code=AUTH_CODE&client_secret={ACCESS}"
         exc = _connection_error(url)
@@ -306,6 +322,21 @@ class TokenLeakPersistenceTests(unittest.TestCase):
         self.assertNotIn(ACCESS, output)
         self.assertNotIn(REFRESH, output)
         self.assertIn("ConnectionError", output)
+
+    def test_backup_logs_do_not_contain_token(self):
+        openai_key = "FAKE_OPENAI_KEY_789"
+        self.context.secrets._memory["openai_api_key"] = openai_key
+        exc = RuntimeError(f"backup failed for token {ACCESS} and key {openai_key}")
+        with patch.object(self.context.backup, "create", side_effect=exc):
+            with self.assertLogs("threads_trend_hunter", level="ERROR") as captured:
+                self.context.scheduler._backup()
+
+        output = "\n".join(captured.output)
+        self.assertNotIn(ACCESS, output)
+        self.assertNotIn(REFRESH, output)
+        self.assertNotIn(openai_key, output)
+        self.assertIn("backup failed", output)
+        self.assertIn("резервного копирования", output)
 
 
 @unittest.skipIf(QApplication is None, "PySide6 is not installed")

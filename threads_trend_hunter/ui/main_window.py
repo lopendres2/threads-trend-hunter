@@ -17,10 +17,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..integrations.threads_api import redact_secrets
 from ..utils import local_str, parse_datetime
 from .pages.analytics import AnalyticsPage
 from .pages.dashboard import DashboardPage
 from .pages.generator import GeneratorPage
+from .pages.library import LibraryPage
 from .pages.publishing import PublishingPage
 from .pages.settings import SettingsPage
 from .pages.trends import TrendHunterPage
@@ -28,10 +30,18 @@ from .widgets import AppSignals
 
 log = logging.getLogger("threads_trend_hunter.ui")
 
+_SECRET_NAMES = (
+    "openai_api_key",
+    "threads_access_token",
+    "threads_refresh_token",
+    "threads_app_secret",
+)
+
 NAV_ITEMS = [
     ("dashboard", "◫", "Dashboard"),
     ("trends", "✦", "Trend Hunter"),
     ("generator", "✎", "AI Generator"),
+    ("library", "▥", "Идеи"),
     ("publishing", "▤", "Publishing"),
     ("analytics", "◔", "Analytics"),
     ("settings", "⚙", "Settings"),
@@ -63,6 +73,7 @@ class MainWindow(QMainWindow):
             "dashboard": DashboardPage(context, self.signals),
             "trends": TrendHunterPage(context, self.signals),
             "generator": GeneratorPage(context, self.signals),
+            "library": LibraryPage(context, self.signals),
             "publishing": PublishingPage(context, self.signals),
             "analytics": AnalyticsPage(context, self.signals),
             "settings": SettingsPage(context, self.signals),
@@ -83,6 +94,24 @@ class MainWindow(QMainWindow):
 
         self.navigate("dashboard")
         self._refresh_sidebar()
+
+    def _secret_values(self) -> tuple[str, ...]:
+        values: list[str] = []
+        for name in _SECRET_NAMES:
+            try:
+                value = self.context.secrets.get(name)
+            except Exception:  # noqa: BLE001 - optional secret source
+                continue
+            if value:
+                values.append(str(value))
+        return tuple(values)
+
+    def _redact(self, text: str) -> str:
+        return redact_secrets(text, *self._secret_values())
+
+    def _safe_error(self, exc: BaseException) -> str:
+        message = str(exc) or type(exc).__name__
+        return f"{type(exc).__name__}: {self._redact(message)}"
 
     # ----------------------------------------------------------------- sidebar
     def _build_sidebar(self) -> QWidget:
@@ -153,8 +182,9 @@ class MainWindow(QMainWindow):
         try:
             page.refresh()
         except Exception as exc:  # noqa: BLE001
-            log.exception("Ошибка обновления страницы %s", key)
-            self._show_toast(f"Не удалось обновить страницу: {exc}", "danger")
+            safe = self._safe_error(exc)
+            log.error("Ошибка обновления страницы %s: %s", key, safe)
+            self._show_toast(f"Не удалось обновить страницу: {safe}", "danger")
         self._refresh_sidebar()
 
     def _open_generator(self, trend_id: int) -> None:
@@ -168,8 +198,16 @@ class MainWindow(QMainWindow):
     def _data_changed(self) -> None:
         self._refresh_sidebar()
         current = self.stack.currentWidget()
-        if current is self.pages["dashboard"]:
-            current.refresh()
+        if current is self.pages.get("dashboard") or current is self.pages.get("library"):
+            page_key = "library" if current is self.pages.get("library") else "dashboard"
+            try:
+                current.refresh()
+            except Exception as exc:  # noqa: BLE001
+                log.error(
+                    "Ошибка обновления страницы %s: %s",
+                    page_key,
+                    self._safe_error(exc),
+                )
 
     def _periodic_refresh(self) -> None:
         self._refresh_sidebar()
@@ -177,8 +215,11 @@ class MainWindow(QMainWindow):
         if current in (self.pages["dashboard"], self.pages["publishing"], self.pages["analytics"]):
             try:
                 current.refresh()
-            except Exception:
-                log.exception("Периодическое обновление не удалось")
+            except Exception as exc:  # noqa: BLE001
+                log.error(
+                    "Периодическое обновление не удалось: %s",
+                    self._safe_error(exc),
+                )
 
     def _refresh_sidebar(self) -> None:
         try:
@@ -202,14 +243,18 @@ class MainWindow(QMainWindow):
                 f"{self.sidebar_connection.text()}   ·   {self.sidebar_ai.text()}   ·   "
                 f"БД: {self.context.config.db_path}"
             )
-        except Exception:
-            log.exception("Не удалось обновить боковую панель")
+        except Exception as exc:  # noqa: BLE001
+            log.error(
+                "Не удалось обновить боковую панель: %s",
+                self._safe_error(exc),
+            )
 
     def _show_toast(self, message: str, tone: str = "info") -> None:
         prefix = {"success": "✓", "warning": "!", "danger": "×"}.get(tone, "·")
-        self.statusBar().showMessage(f"{prefix} {message}", 8000)
         if tone == "danger":
+            message = self._redact(message)
             log.warning("UI: %s", message)
+        self.statusBar().showMessage(f"{prefix} {message}", 8000)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self._closing:
@@ -218,6 +263,9 @@ class MainWindow(QMainWindow):
         self._closing = True
         try:
             self.context.shutdown()
-        except Exception:
-            log.exception("Ошибка при завершении приложения")
+        except Exception as exc:  # noqa: BLE001
+            log.error(
+                "Ошибка при завершении приложения: %s",
+                self._safe_error(exc),
+            )
         event.accept()

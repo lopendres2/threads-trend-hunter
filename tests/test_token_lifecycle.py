@@ -18,6 +18,7 @@ from threads_trend_hunter.integrations.threads_api import (
     ThreadsAPIError,
 )
 from threads_trend_hunter.models import Account, GeneratedPost, OwnPost, Publication
+from threads_trend_hunter.services.rate_limits import RATE_LIMIT_UNTIL_KEY
 from threads_trend_hunter.utils import local_str, utcnow
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -296,6 +297,68 @@ class SchedulerRefreshTests(_TokenFixture):
         )
         self.assertEqual(
             self.context.secrets._memory["threads_access_token"], NEW_TOKEN
+        )
+
+    def test_scheduler_skips_refresh_during_rate_limit_window(self):
+        expiry = utcnow() + timedelta(hours=1)
+        self._real_mode(expiry=expiry)
+        self.context.settings.set(
+            RATE_LIMIT_UNTIL_KEY, (utcnow() + timedelta(seconds=60)).isoformat()
+        )
+
+        with patch.object(ThreadsAPI, "refresh_long_lived") as refresh:
+            with self.assertLogs(
+                "threads_trend_hunter.scheduler", level="INFO"
+            ) as logs:
+                self.context.scheduler._refresh_token()
+
+        refresh.assert_not_called()
+        self.assertEqual(
+            self.context.secrets._memory["threads_access_token"], TOKEN
+        )
+        stored = self._account()
+        self.assertEqual(stored.token_expires_at, expiry)
+        self.assertTrue(stored.is_active)
+        output = "\n".join(logs.output)
+        self.assertIn("приостановлено", output.lower())
+        self.assertNotIn("не удалось", output.lower())
+
+    def test_scheduler_refreshes_without_rate_limit_window(self):
+        self._real_mode(expiry=utcnow() + timedelta(hours=1))
+        self.context.settings.set(RATE_LIMIT_UNTIL_KEY, "")
+
+        with patch.object(
+            ThreadsAPI,
+            "refresh_long_lived",
+            return_value={"access_token": NEW_TOKEN, "expires_in": 3600},
+        ) as refresh:
+            self.context.scheduler._refresh_token()
+
+        refresh.assert_called_once_with(TOKEN)
+        self.assertEqual(
+            self.context.secrets._memory["threads_access_token"], NEW_TOKEN
+        )
+
+    def test_scheduler_refreshes_after_rate_limit_window_expires(self):
+        self._real_mode(expiry=utcnow() + timedelta(hours=1))
+        self.context.settings.set(
+            RATE_LIMIT_UNTIL_KEY, (utcnow() - timedelta(seconds=1)).isoformat()
+        )
+
+        with patch.object(
+            ThreadsAPI,
+            "refresh_long_lived",
+            return_value={"access_token": NEW_TOKEN, "expires_in": 3600},
+        ) as refresh:
+            self.context.scheduler._refresh_token()
+
+        refresh.assert_called_once_with(TOKEN)
+        self.assertEqual(
+            self.context.secrets._memory["threads_access_token"], NEW_TOKEN
+        )
+        self.assertGreater(
+            self._account().token_expires_at,
+            utcnow() + timedelta(minutes=50),
         )
 
     def test_scheduler_refreshes_when_expiry_is_unknown(self):
