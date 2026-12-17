@@ -1,21 +1,21 @@
 # ARCHITECTURE.md — фактическая архитектура
 
 Документ описывает **то, что реально реализовано**, а не желаемую схему.
-Дата среза: 2026-12-07.
+Дата среза: 2026-12-17.
 
 ## 1. Общая схема
 
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │ PySide6 UI                                                  │
-│ MainWindow → 6 pages → dialogs/widgets                      │
+│ MainWindow → 7 pages → dialogs/widgets                      │
 │ фоновые операции через Worker (QThreadPool)                 │
 └───────────────────────────┬─────────────────────────────────┘
                             │ вызовы сервисов
 ┌───────────────────────────▼─────────────────────────────────┐
 │ Services (бизнес-логика)                                    │
 │ accounts, trends, scoring, ai, generation, publishing,      │
-│ analytics, scheduler, backup, settings                      │
+│ analytics, scheduler, backup, rate_limits, settings         │
 └───────────────┬───────────────────────────────┬─────────────┘
                 │                               │
 ┌───────────────▼───────────────┐   ┌───────────▼─────────────┐
@@ -102,18 +102,19 @@
 | `trends.py` | сбор (демо/API), upsert по `external_id`, дедуп, snapshots, пересчёт, AI-enrichment, запросы/фильтры, сохранение |
 | `scoring.py` | классификация темы и формата, spam-фильтр, relevance, virality, trend_score, confidence |
 | `ai.py` | OpenAI JSON-анализ, генерация 3 вариантов, n-граммная оригинальность, локальные fallback-и |
-| `generation.py` | сохранение батча вариантов, статусы, редактирование, копия, счётчики |
+| `generation.py` | сохранение батча вариантов, статусы, редактирование, копия, счётчики, библиотека идей, управление идеями |
 | `publishing.py` | планирование, публикация, ручное подтверждение, отмена, перенос, правка, очередь, календарь, stale recovery |
 | `analytics.py` | dashboard, overview за N дней, агрегаты, темы, форматы, лучшее время, CSV-строки |
 | `scheduler.py` | APScheduler jobs |
 | `backup.py` | создание, список, prune, restore с safety-копией |
+| `rate_limits.py` | окно rate-limit Threads API в `app_settings` |
 | `settings.py` | кэш и типизированный доступ к `app_settings` |
 
 ### 3.4 UI
 
 | Файл | Ответственность |
 | --- | --- |
-| `main_window.py` | сайдбар, `QStackedWidget`, 6 страниц, toast, навигация |
+| `main_window.py` | сайдбар, `QStackedWidget`, 7 страниц, toast, навигация |
 | `theme.py` | `APP_QSS` |
 | `widgets.py` | `AppSignals`, `Worker` (QRunnable), `Badge`, `Card`, `StatCard`, `ScoreRing`, `BarList`, `MarkedCalendar`, `DemoBanner`, `EmptyState` |
 | `dialogs.py` | `ScheduleDialog`, `EditTextDialog`, `confirm_publish`, `OAuthDialog` |
@@ -121,7 +122,8 @@
 | `pages/trends.py` | фильтры, сортировка, карточки, сохранение, генерация |
 | `pages/generator.py` | 3 варианта, редактор, копирование, сохранение, отклонение, очередь, публикация |
 | `pages/publishing.py` | календарь, таблица очереди/истории, approve/publish/edit/move/cancel |
-| `pages/analytics.py` | сводка, темы, форматы, лучшее время, топ-посты, CSV |
+| `pages/analytics.py` | сводка, темы, форматы, лучшее время, топ-посты, CSV, эффективность трендов |
+| `pages/library.py` | библиотека идей: поиск, фильтры, редактирование, удаление, копирование, переход к тренду |
 | `pages/settings.py` | 5 вкладок: аккаунт, AI, сбор, публикации, данные/логи |
 
 ## 4. Модель данных
@@ -152,7 +154,7 @@ SQLite, SQLAlchemy 2.x, `Base.metadata.create_all()`. Миграций (Alembic)
 - `GeneratedPost`: `draft`, `saved`, `selected`, `scheduled`,
   `awaiting_approval`, `publishing`, `published`, `failed`, `rejected`, `cancelled`.
 - `Publication`: `scheduled`, `awaiting_approval`, `publishing`,
-  `published`, `failed`, `cancelled`.
+  `published`, `uncertain`, `failed`, `cancelled`.
 
 Время везде хранится как naive UTC; локальное время — только на границе UI.
 
@@ -267,9 +269,10 @@ publish_publication()
 
 `SecretStore`:
 
-- приоритет — env: `THREADS_ACCESS_TOKEN`, `OPENAI_API_KEY`/`LLM_API_KEY`,
+- приоритет — память/keyring (сохранённый для подключённого аккаунта секрет):
+  `THREADS_ACCESS_TOKEN`, `OPENAI_API_KEY`/`LLM_API_KEY`, `THREADS_APP_ID`;
+- затем env как fallback: `THREADS_ACCESS_TOKEN`, `OPENAI_API_KEY`/`LLM_API_KEY`,
   `THREADS_APP_ID`, `THREADS_APP_SECRET`;
-- затем OS keyring (service `com.threads-trend-hunter`);
 - при недоступном keyring — память до закрытия приложения + явное
   предупреждение/исключение `SecretStoreError`;
 - App Secret используется только для обмена кода на токен и не сохраняется.
@@ -291,7 +294,7 @@ publish_publication()
 - Бэкап: SQLite native backup API; файлы
   `backups/trend_hunter_<label>_<timestamp>.db`; хранится 30 последних.
 - Restore: safety-копия `before_restore`, `db.dispose()`, копирование файла;
-  требуется перезапуск приложения.
+  sidecar-файлы `-wal`/`-shm` не остаются; требуется перезапуск приложения.
 
 ## 10. Точки расширения
 
@@ -313,4 +316,4 @@ publish_publication()
 - Нет rate-limiter/quota tracker для 2 200 keyword-запросов и 250 публикаций.
 - Нет image/video/carousel publishing.
 - Нет Profile Discovery / `profile_posts`.
-- Нет CI, линтера, type-check и git-истории.
+- Нет CI, линтера и type-check.

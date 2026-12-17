@@ -19,6 +19,34 @@ DEFAULT_SCOPES = [
     "threads_keyword_search",
 ]
 
+DEFAULT_REDIRECT_PORT = 8765
+DEFAULT_REDIRECT_PATH = "/callback"
+DEFAULT_REDIRECT_URI = (
+    f"http://127.0.0.1:{DEFAULT_REDIRECT_PORT}{DEFAULT_REDIRECT_PATH}"
+)
+
+
+def normalize_redirect_uri(value: str) -> str:
+    """Return one canonical redirect URI or reject ambiguous variants.
+
+    Authorize URL and token exchange must use byte-for-byte identical values;
+    a trailing slash is rejected instead of being silently accepted as equal.
+    """
+    uri = (value or "").strip()
+    if not uri:
+        raise ValueError("Redirect URI не указан.")
+    parsed = urlparse(uri)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("Redirect URI должен быть абсолютным http(s) URL.")
+    if parsed.fragment:
+        raise ValueError("Redirect URI не должен содержать fragment.")
+    if uri.endswith("/"):
+        raise ValueError(
+            "Redirect URI не должен заканчиваться на «/»: укажите точное "
+            "значение из настроек приложения Meta."
+        )
+    return uri
+
 
 @dataclass(slots=True)
 class OAuthCallback:
@@ -128,8 +156,8 @@ class LocalOAuthServer:
 
     def __init__(
         self,
-        port: int = 8765,
-        path: str = "/callback",
+        port: int = DEFAULT_REDIRECT_PORT,
+        path: str = DEFAULT_REDIRECT_PATH,
         *,
         state: str | None = None,
         timeout: float = 180.0,
@@ -147,6 +175,8 @@ class LocalOAuthServer:
 
     @property
     def redirect_uri(self) -> str:
+        if self.port == DEFAULT_REDIRECT_PORT and self.path == DEFAULT_REDIRECT_PATH:
+            return DEFAULT_REDIRECT_URI
         return f"http://127.0.0.1:{self.port}{self.path}"
 
     @property

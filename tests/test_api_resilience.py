@@ -78,6 +78,7 @@ class SequenceSession:
                 "url": url,
                 "params": dict(params or {}),
                 "data": dict(data or {}),
+                "headers": dict(kwargs.get("headers") or {}),
             }
         )
         if not self.results:
@@ -117,6 +118,17 @@ class _ApiFixture(unittest.TestCase):
 # API-2: retry/backoff for idempotent requests
 # --------------------------------------------------------------------------- #
 class GetRetryTests(_ApiFixture):
+    def test_get_sends_access_token_in_authorization_header_not_url(self):
+        session = SequenceSession(FakeResponse(200, {"data": []}))
+
+        self._api(session).get_me()
+
+        call = session.calls[0]
+        self.assertNotIn(TOKEN, call["url"])
+        self.assertNotIn("access_token", call["params"])
+        self.assertNotIn(TOKEN, str(call["params"]))
+        self.assertEqual(call["headers"]["Authorization"], f"Bearer {TOKEN}")
+
     def test_get_retries_after_429_and_honours_zero_retry_after(self):
         session = SequenceSession(
             FakeResponse(429, _rate_limit_error(), {"Retry-After": "0"}),
@@ -402,6 +414,54 @@ class PublishPostTests(_ApiFixture):
 
         self.assertEqual(len(session.calls), 1)
         self.assertEqual(self.sleeps, [])
+
+    def test_generic_transport_error_on_post_is_uncertain(self):
+        session = SequenceSession(
+            requests.HTTPError(f"protocol error /threads_publish?access_token={TOKEN}")
+        )
+
+        with self.assertRaises(ThreadsAPIUncertainError) as caught:
+            self._api(session).publish_container("container-1")
+
+        self.assertTrue(caught.exception.uncertain)
+        self.assertNotIn(TOKEN, str(caught.exception))
+        self.assertEqual(len(session.calls), 1)
+
+    def test_missing_publish_id_is_uncertain(self):
+        session = SequenceSession(FakeResponse(200, {"id": ""}))
+
+        with self.assertRaises(ThreadsAPIUncertainError) as caught:
+            self._api(session).publish_container("container-1")
+
+        self.assertTrue(caught.exception.uncertain)
+        self.assertIn("id", str(caught.exception))
+
+    def test_missing_container_id_is_uncertain(self):
+        session = SequenceSession(FakeResponse(200, {}))
+
+        with self.assertRaises(ThreadsAPIUncertainError) as caught:
+            self._api(session).create_text_container("Привет")
+
+        self.assertTrue(caught.exception.uncertain)
+
+    def test_wait_for_container_timeout_raises_instead_of_returning_in_progress(self):
+        api = self._api(SequenceSession())
+        with patch.object(api, "_get", return_value={"status": "IN_PROGRESS"}):
+            with self.assertRaises(ThreadsAPIError) as caught:
+                api.wait_for_container("container-1", attempts=2, delay=0)
+
+        self.assertFalse(caught.exception.uncertain)
+        self.assertIn("IN_PROGRESS", str(caught.exception))
+
+    def test_publish_text_does_not_publish_unconfirmed_container(self):
+        api = self._api(SequenceSession())
+        with patch.object(api, "create_text_container", return_value="container-1"), patch.object(
+            api, "wait_for_container", return_value="IN_PROGRESS"
+        ), patch.object(api, "publish_container") as publish:
+            with self.assertRaises(ThreadsAPIError):
+                api.publish_text("Привет", wait_attempts=1)
+
+        publish.assert_not_called()
 
 
 # --------------------------------------------------------------------------- #

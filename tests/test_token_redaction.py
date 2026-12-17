@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 import unittest
@@ -79,6 +80,38 @@ class _StaticSession:
         return self.response
 
 
+class _RecordingSession:
+    def __init__(self, response: _Response | None = None) -> None:
+        self.response = response or _Response(
+            200, {"access_token": "NEW_LONG_TOKEN_123"}
+        )
+        self.calls: list[dict] = []
+
+    def post(self, url, **kwargs):  # noqa: ANN001
+        self.calls.append(
+            {
+                "method": "POST",
+                "url": url,
+                "params": dict(kwargs.get("params") or {}),
+                "data": dict(kwargs.get("data") or {}),
+                "headers": dict(kwargs.get("headers") or {}),
+            }
+        )
+        return self.response
+
+    def get(self, url, **kwargs):  # noqa: ANN001
+        self.calls.append(
+            {
+                "method": "GET",
+                "url": url,
+                "params": dict(kwargs.get("params") or {}),
+                "data": dict(kwargs.get("data") or {}),
+                "headers": dict(kwargs.get("headers") or {}),
+            }
+        )
+        return self.response
+
+
 class RedactionUnitTests(unittest.TestCase):
     def test_query_tokens_and_codes_are_redacted(self):
         text = (
@@ -110,6 +143,19 @@ class RedactionUnitTests(unittest.TestCase):
             redact_secrets("Invalid OAuth access token."),
             "Invalid OAuth access token.",
         )
+
+    def test_bearer_and_json_secrets_are_redacted(self):
+        text = (
+            f"Authorization: Bearer {ACCESS} "
+            f'{{"client_secret": "{REFRESH}", "error_code": 190}}'
+        )
+        safe = redact_secrets(text)
+
+        self.assertNotIn(ACCESS, safe)
+        self.assertNotIn(REFRESH, safe)
+        self.assertIn("Bearer ***", safe)
+        self.assertIn('"client_secret": "***"', safe)
+        self.assertIn('"error_code": 190', safe)
 
 
 class ThreadsAPIErrorRedactionTests(unittest.TestCase):
@@ -222,6 +268,47 @@ class ThreadsAPIErrorRedactionTests(unittest.TestCase):
         self.assertNotIn(ACCESS, message)
         self.assertIn("обновить токен", message)
         self.assertIn("ConnectionError", message)
+
+    def test_token_exchange_requests_keep_secrets_out_of_url(self):
+        long_session = _RecordingSession()
+        ThreadsAPI.exchange_long_lived(
+            ACCESS, REFRESH, session=long_session
+        )
+        long_call = long_session.calls[0]
+        self.assertEqual(long_call["method"], "POST")
+        self.assertNotIn(ACCESS, long_call["url"])
+        self.assertNotIn(REFRESH, long_call["url"])
+        self.assertNotIn("access_token", long_call["params"])
+        self.assertNotIn("client_secret", long_call["params"])
+        self.assertEqual(long_call["data"]["access_token"], ACCESS)
+        self.assertEqual(long_call["data"]["client_secret"], REFRESH)
+
+        refresh_session = _RecordingSession()
+        ThreadsAPI.refresh_long_lived(REFRESH, session=refresh_session)
+        refresh_call = refresh_session.calls[0]
+        self.assertEqual(refresh_call["method"], "POST")
+        self.assertNotIn(REFRESH, refresh_call["url"])
+        self.assertNotIn("access_token", refresh_call["params"])
+        self.assertEqual(refresh_call["data"]["access_token"], REFRESH)
+
+    def test_global_log_filter_redacts_query_and_bearer_secrets(self):
+        from threads_trend_hunter.logging_setup import RedactingFilter
+
+        record = logging.LogRecord(
+            "threads_trend_hunter.test",
+            logging.ERROR,
+            __file__,
+            1,
+            f"failed /me?access_token={ACCESS}&code=AUTH_CODE Bearer {REFRESH}",
+            (),
+            None,
+        )
+        self.assertTrue(RedactingFilter().filter(record))
+        message = record.getMessage()
+        self.assertNotIn(ACCESS, message)
+        self.assertNotIn(REFRESH, message)
+        self.assertNotIn("AUTH_CODE", message)
+        self.assertIn("access_token=***", message)
 
 
 class _FailOnPostsAPI:

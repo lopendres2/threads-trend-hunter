@@ -12,12 +12,14 @@ from unittest.mock import Mock, patch
 
 from threads_trend_hunter.context import create_context
 from threads_trend_hunter.integrations.oauth import (
+    DEFAULT_REDIRECT_URI,
     LocalOAuthServer,
     OAuthCallback,
     OAuthCancelled,
     OAuthError,
     OAuthStateGuard,
     OAuthTimeout,
+    normalize_redirect_uri,
     parse_callback_url,
 )
 
@@ -104,6 +106,15 @@ class LocalServerWaitTests(unittest.TestCase):
         server = LocalOAuthServer(state="fixed-state")
         url = server.authorize_url("app-id")
         self.assertEqual(_query(url)["state"], "fixed-state")
+
+    def test_server_and_dialog_share_one_canonical_redirect_uri(self):
+        self.assertEqual(LocalOAuthServer().redirect_uri, CALLBACK)
+        self.assertEqual(DEFAULT_REDIRECT_URI, CALLBACK)
+        self.assertEqual(normalize_redirect_uri(f"  {CALLBACK}  "), CALLBACK)
+        with self.assertRaises(ValueError):
+            normalize_redirect_uri(f"{CALLBACK}/")
+        with self.assertRaises(ValueError):
+            normalize_redirect_uri("http://127.0.0.1:8765/callback#fragment")
 
 
 class OAuthStateGuardTests(unittest.TestCase):
@@ -394,6 +405,73 @@ class OAuthDialogFlowTests(unittest.TestCase):
         self.assertNotIn(secret, dialog.status.text())
         self.assertIn("***", dialog.status.text())
         self.assertNotIn(secret, str(warning.call_args))
+        dialog.deleteLater()
+
+    def test_dialog_default_redirect_uri_is_canonical(self):
+        dialog = self._dialog()
+        self.assertEqual(dialog.redirect_uri.text(), DEFAULT_REDIRECT_URI)
+        dialog.deleteLater()
+
+    def test_browser_flow_rejects_trailing_slash_redirect_uri(self):
+        dialog = self._dialog()
+        dialog.redirect_uri.setText(f"{CALLBACK}/")
+        with patch(
+            "threads_trend_hunter.ui.dialogs.QMessageBox.warning"
+        ) as warning, patch.object(QDesktopServices, "openUrl") as open_url:
+            dialog._start_browser()
+
+        warning.assert_called_once()
+        open_url.assert_not_called()
+        self.assertIsNone(dialog._server)
+        self.assertIsNone(dialog._worker)
+        dialog.deleteLater()
+
+    def test_manual_flow_rejects_ambiguous_redirect_uri(self):
+        dialog = self._dialog()
+        dialog.redirect_uri.setText(f"{CALLBACK}/")
+        with patch(
+            "threads_trend_hunter.ui.dialogs.QMessageBox.warning"
+        ) as warning:
+            self.assertIsNone(dialog._prepare_manual_authorize())
+
+        warning.assert_called_once()
+        self.assertEqual(dialog._states.peek(), "")
+        dialog.deleteLater()
+
+    def test_manual_exchange_reuses_authorize_redirect_uri(self):
+        dialog = self._dialog()
+        url = dialog._prepare_manual_authorize()
+        state = _query(url)["state"]
+        dialog.redirect_uri.setText("https://example.com/other-callback")
+        dialog.manual_uri.setText(f"{CALLBACK}?code=manual-1&state={state}")
+        captured: list[tuple] = []
+
+        with patch.object(
+            dialog, "_start_worker", side_effect=lambda *args, **kwargs: captured.append(args)
+        ):
+            dialog._exchange_manual_uri()
+
+        self.assertEqual(captured[0][4], CALLBACK)
+        dialog.deleteLater()
+
+    def test_app_secret_env_fallback_is_used_but_never_saved(self):
+        from threads_trend_hunter.ui.dialogs import OAuthDialog
+
+        dialog = OAuthDialog(self.context)
+        dialog.client_id.setText("app-id")
+        dialog.client_secret.clear()
+        with patch.dict(os.environ, {"THREADS_APP_SECRET": "env-app-secret"}):
+            with patch.object(
+                self.context.secrets, "set", wraps=self.context.secrets.set
+            ) as setter:
+                credentials = dialog._credentials()
+
+        self.assertEqual(credentials, ("app-id", "env-app-secret"))
+        calls = [call.args for call in setter.call_args_list]
+        self.assertIn(("threads_app_id", "app-id"), calls)
+        self.assertFalse(
+            any(name == "threads_app_secret" for name, _value in calls)
+        )
         dialog.deleteLater()
 
 

@@ -23,12 +23,14 @@ from PySide6.QtWidgets import (
 )
 
 from ..integrations.oauth import (
+    DEFAULT_REDIRECT_URI,
     DEFAULT_SCOPES,
     LocalOAuthServer,
     OAuthCallback,
     OAuthCancelled,
     OAuthError,
     OAuthStateGuard,
+    normalize_redirect_uri,
     parse_callback_url,
 )
 from ..integrations.threads_api import ThreadsAPI, expiration_from_payload, redact_secrets
@@ -197,6 +199,7 @@ class OAuthDialog(QDialog):
         self._worker: Worker | None = None
         self._states = OAuthStateGuard()
         self._torn_down = False
+        self._pending_redirect_uri: str | None = None
         # If the dialog is destroyed without close()/reject(), silence the
         # worker before the C++ object disappears.
         self.destroyed.connect(lambda *_: self._teardown())
@@ -225,8 +228,10 @@ class OAuthDialog(QDialog):
         self.client_id.setText(str(context.secrets.get("threads_app_id") or ""))
         self.client_secret = QLineEdit()
         self.client_secret.setEchoMode(QLineEdit.EchoMode.Password)
-        self.client_secret.setPlaceholderText("App Secret — не сохраняется")
-        self.redirect_uri = QLineEdit("http://127.0.0.1:8765/callback")
+        self.client_secret.setPlaceholderText(
+            "App Secret — не сохраняется (или THREADS_APP_SECRET)"
+        )
+        self.redirect_uri = QLineEdit(DEFAULT_REDIRECT_URI)
         form.addRow("Threads App ID:", self.client_id)
         form.addRow("App Secret:", self.client_secret)
         form.addRow("Redirect URI:", self.redirect_uri)
@@ -312,6 +317,7 @@ class OAuthDialog(QDialog):
         """Abandon any previous attempt and invalidate its state/callback."""
         self._cancel_worker()
         self._states.reset()
+        self._pending_redirect_uri = None
 
     def _secret_values(self, *extra: str) -> tuple[str, ...]:
         values: list[str] = []
@@ -365,8 +371,21 @@ class OAuthDialog(QDialog):
     def _credentials(self) -> tuple[str, str] | None:
         client_id = self.client_id.text().strip()
         secret = self.client_secret.text().strip()
+        if not secret:
+            # THREADS_APP_SECRET is an explicit read-only fallback; the value
+            # is used for this exchange only and is never written back.
+            try:
+                secret = str(
+                    self.context.secrets.get("threads_app_secret") or ""
+                ).strip()
+            except Exception:  # noqa: BLE001 - optional secret source
+                secret = ""
         if not client_id or not secret:
-            QMessageBox.warning(self, "Нужны данные", "Введите Threads App ID и App Secret.")
+            QMessageBox.warning(
+                self,
+                "Нужны данные",
+                "Введите Threads App ID и App Secret или задайте THREADS_APP_SECRET.",
+            )
             return None
         scopes = DEFAULT_SCOPES
         try:
@@ -375,20 +394,27 @@ class OAuthDialog(QDialog):
             pass
         return client_id, secret
 
+    def _redirect_uri(self) -> str | None:
+        try:
+            return normalize_redirect_uri(self.redirect_uri.text())
+        except ValueError as exc:
+            QMessageBox.warning(
+                self, "Некорректный redirect URI", str(exc)
+            )
+            return None
+
     def _prepare_manual_authorize(self) -> str | None:
         """Create a fresh state and authorize URL without starting a listener."""
         credentials = self._credentials()
         if not credentials:
             return None
         client_id, _secret = credentials
-        redirect_uri = self.redirect_uri.text().strip()
+        redirect_uri = self._redirect_uri()
         if not redirect_uri:
-            QMessageBox.warning(
-                self, "Нужен redirect URI", "Укажите redirect URI из настроек приложения Meta."
-            )
             return None
         self._reset_flow()
         state = self._states.issue()
+        self._pending_redirect_uri = redirect_uri
         url = ThreadsAPI.build_authorize_url(
             client_id=client_id,
             redirect_uri=redirect_uri,
@@ -412,13 +438,15 @@ class OAuthDialog(QDialog):
         if not credentials:
             return
         client_id, secret = credentials
-        redirect_uri = self.redirect_uri.text().strip()
-        if redirect_uri.rstrip("/") != "http://127.0.0.1:8765/callback":
+        redirect_uri = self._redirect_uri()
+        if not redirect_uri:
+            return
+        if redirect_uri != DEFAULT_REDIRECT_URI:
             QMessageBox.warning(
                 self,
                 "Нестандартный redirect URI",
                 "Встроенный локальный сервер умеет принимать только "
-                "http://127.0.0.1:8765/callback. Для другого URI используйте "
+                f"{DEFAULT_REDIRECT_URI}. Для другого URI используйте "
                 "ссылку и обмен кода вручную.",
             )
             return
@@ -505,7 +533,11 @@ class OAuthDialog(QDialog):
             QMessageBox.warning(self, "Проверка callback", str(exc))
             return
         client_id, secret = credentials
-        redirect_uri = self.redirect_uri.text().strip()
+        # Reuse the exact redirect URI from the authorize step; editing the
+        # field after generating the link must not change the exchange value.
+        redirect_uri = self._pending_redirect_uri or self._redirect_uri()
+        if not redirect_uri:
+            return
         self.manual_uri.clear()
         self._start_worker(
             self._exchange,

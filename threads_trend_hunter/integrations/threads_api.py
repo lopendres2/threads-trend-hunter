@@ -24,6 +24,7 @@ from ..config import (
     THREADS_OAUTH_URL,
     THREADS_REFRESH_TOKEN_URL,
     THREADS_TOKEN_URL,
+    known_secret_values,
 )
 from ..utils import parse_datetime
 
@@ -54,6 +55,10 @@ _RATE_LIMIT_USAGE_KEYS = ("call_count", "total_cputime", "total_time")
 
 _SENSITIVE_PARAM_RE = re.compile(
     r"(?i)\b(access_token|refresh_token|client_secret|input_token|code)=([^&\s'\")]+)"
+)
+_BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+([A-Za-z0-9._~+/=-]+)")
+_JSON_SECRET_RE = re.compile(
+    r'(?i)("(?:access_token|refresh_token|client_secret|input_token|code)"\s*:\s*")([^"]+)(")'
 )
 
 
@@ -154,10 +159,12 @@ def redact_secrets(text: Any, *secrets: str) -> str:
     leading underscore is a word character, so ``\\bcode=`` cannot start there.
     """
     safe = str(text if text is not None else "")
-    for secret in secrets:
+    for secret in (*known_secret_values(), *secrets):
         if secret and len(secret) >= 4:
             safe = safe.replace(secret, "***")
-    return _SENSITIVE_PARAM_RE.sub(r"\1=***", safe)
+    safe = _SENSITIVE_PARAM_RE.sub(r"\1=***", safe)
+    safe = _BEARER_RE.sub(r"\1 ***", safe)
+    return _JSON_SECRET_RE.sub(r"\1***\3", safe)
 
 
 def _redact_payload(value: Any, secrets: tuple[str, ...]) -> Any:
@@ -422,9 +429,13 @@ class ThreadsAPI:
         Meta answered 429 (the request was definitely rejected).
         """
         url = path if path.startswith("http") else f"{self.base_url}/{path.lstrip('/')}"
-        params = kwargs.pop("params", {}) or {}
+        safe_path = redact_secrets(path, self.access_token)
+        params = dict(kwargs.pop("params", {}) or {})
         data = kwargs.pop("data", {}) or {}
-        params["access_token"] = self.access_token
+        headers = dict(kwargs.pop("headers", {}) or {})
+        # Keep the access token out of the URL/query string.  Meta's Graph and
+        # Threads APIs accept it in the Authorization header.
+        headers.setdefault("Authorization", f"Bearer {self.access_token}")
         method = method.upper()
         policy = retry_policy or (
             "idempotent" if method in {"GET", "HEAD"} else "none"
@@ -439,6 +450,7 @@ class ThreadsAPI:
                     url,
                     params=params,
                     data=data,
+                    headers=headers,
                     timeout=self.timeout,
                     **kwargs,
                 )
@@ -448,7 +460,7 @@ class ThreadsAPI:
                     log.warning(
                         "Threads API %s %s: %s, повтор %d/%d через %.2f с",
                         method,
-                        path,
+                        safe_path,
                         type(exc).__name__,
                         attempt,
                         self.max_retries,
@@ -463,12 +475,13 @@ class ThreadsAPI:
                     uncertain=policy != "idempotent",
                 ) from None
             except requests.RequestException as exc:
-                # Non-transient transport error (bad URL, protocol error, ...).
-                raise ThreadsAPIError(
-                    f"Сетевая ошибка Threads API ({type(exc).__name__}): {exc}",
-                    secrets=(self.access_token,),
-                    attempts=attempt,
-                    network_error=True,
+                # Any other transport error on a non-idempotent request is
+                # ambiguous too: Meta may already have applied the side effect.
+                raise self._network_error(
+                    exc,
+                    method=method,
+                    attempt=attempt,
+                    uncertain=policy != "idempotent",
                 ) from None
 
             status = int(getattr(response, "status_code", 0) or 0)
@@ -506,7 +519,7 @@ class ThreadsAPI:
                     log.warning(
                         "Threads API %s %s: HTTP %d, повтор %d/%d через %.2f с",
                         method,
-                        path,
+                        safe_path,
                         status,
                         attempt,
                         self.max_retries,
@@ -675,7 +688,11 @@ class ThreadsAPI:
         )
         container_id = str(payload.get("id") or "")
         if not container_id:
-            raise ThreadsAPIError("Threads API не вернул id контейнера публикации.")
+            raise ThreadsAPIUncertainError(
+                "Threads API не вернул id контейнера публикации. "
+                "Результат создания контейнера неизвестен.",
+                secrets=(self.access_token,),
+            )
         return container_id
 
     def wait_for_container(self, container_id: str, *, attempts: int = 10, delay: float = 2.0) -> str:
@@ -691,7 +708,11 @@ class ThreadsAPI:
                     secrets=(self.access_token,),
                 )
             time.sleep(delay)
-        return status
+        raise ThreadsAPIError(
+            f"Контейнер публикации не готов (статус: {status or 'неизвестен'}). "
+            "Публикация не отправлена.",
+            secrets=(self.access_token,),
+        )
 
     def publish_container(self, container_id: str) -> str:
         # Never retried: an ambiguous network/5xx result may already have
@@ -701,7 +722,11 @@ class ThreadsAPI:
         )
         media_id = str(payload.get("id") or "")
         if not media_id:
-            raise ThreadsAPIError("Threads API не вернул id опубликованного поста.")
+            raise ThreadsAPIUncertainError(
+                "Threads API не вернул id опубликованного поста. "
+                "Проверьте публикацию в Threads.",
+                secrets=(self.access_token,),
+            )
         return media_id
 
     def publish_text(
@@ -714,10 +739,15 @@ class ThreadsAPI:
     ) -> PublishResult:
         container_id = self.create_text_container(text, topic_tag=topic_tag)
         if wait_for_ready:
-            try:
-                self.wait_for_container(container_id, attempts=wait_attempts, delay=1.5)
-            except ThreadsAPIError:
-                raise
+            status = self.wait_for_container(
+                container_id, attempts=wait_attempts, delay=1.5
+            )
+            if status not in {"FINISHED", "PUBLISHED"}:
+                raise ThreadsAPIError(
+                    f"Контейнер публикации не готов (статус: {status or 'неизвестен'}). "
+                    "Публикация не отправлена.",
+                    secrets=(self.access_token,),
+                )
         media_id = self.publish_container(container_id)
         permalink = ""
         try:
@@ -798,9 +828,11 @@ class ThreadsAPI:
     ) -> dict[str, Any]:
         http = session or requests.Session()
         try:
-            response = http.get(
+            # Secrets stay in the HTTPS POST body instead of the URL query
+            # string, so proxies and transport errors never expose them.
+            response = http.post(
                 THREADS_LONG_TOKEN_URL,
-                params={
+                data={
                     "grant_type": "th_exchange_token",
                     "client_secret": app_secret,
                     "access_token": short_lived_token,
@@ -828,9 +860,9 @@ class ThreadsAPI:
     ) -> dict[str, Any]:
         http = session or requests.Session()
         try:
-            response = http.get(
+            response = http.post(
                 THREADS_REFRESH_TOKEN_URL,
-                params={
+                data={
                     "grant_type": "th_refresh_token",
                     "access_token": long_lived_token,
                 },
@@ -852,20 +884,26 @@ class ThreadsAPI:
         return payload
 
     @staticmethod
-    def debug_token(token: str, app_access_token: str | None = None) -> dict[str, Any]:
+    def debug_token(
+        token: str,
+        app_access_token: str | None = None,
+        *,
+        session: requests.Session | None = None,
+    ) -> dict[str, Any]:
         """Optional token inspection via the Graph debug endpoint.
 
         Threads currently exposes a dedicated ``/debug_token`` reference but
         not all app types can call it; the UI treats this as best effort.
+        Both tokens are sent in headers/body rather than the URL query.
         """
-        params = {"input_token": token}
-        if app_access_token:
-            params["access_token"] = app_access_token
-        else:
-            params["access_token"] = token
+        http = session or requests.Session()
+        auth_token = app_access_token or token
         try:
-            response = requests.get(
-                f"{THREADS_GRAPH_URL}/debug_token", params=params, timeout=20
+            response = http.post(
+                f"{THREADS_GRAPH_URL}/debug_token",
+                headers={"Authorization": f"Bearer {auth_token}"},
+                data={"input_token": token},
+                timeout=20,
             )
             return response.json()
         except (requests.RequestException, ValueError):

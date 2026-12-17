@@ -114,6 +114,29 @@ class SecretStoreError(RuntimeError):
     pass
 
 
+# Values registered here are scrubbed from logs and error text as a last line
+# of defence, even when a call site forgot to pass the secret explicitly.
+_KNOWN_SECRETS: set[str] = set()
+_SECRET_KEYS = frozenset(
+    {
+        "threads_access_token",
+        "threads_refresh_token",
+        "threads_app_secret",
+        "openai_api_key",
+    }
+)
+
+
+def register_secret_value(value: str | None) -> None:
+    text = (value or "").strip()
+    if len(text) >= 4:
+        _KNOWN_SECRETS.add(text)
+
+
+def known_secret_values() -> tuple[str, ...]:
+    return tuple(_KNOWN_SECRETS)
+
+
 class SecretStore:
     """Store tokens in the operating system keyring, never in SQLite.
 
@@ -148,7 +171,10 @@ class SecretStore:
         for env_name in self.ENV_NAMES.get(name, ()):
             value = os.getenv(env_name)
             if value and value.strip():
-                return value.strip()
+                cleaned = value.strip()
+                if name in _SECRET_KEYS:
+                    register_secret_value(cleaned)
+                return cleaned
         return None
 
     def _keyring_value(self, name: str) -> str | None:
@@ -161,12 +187,18 @@ class SecretStore:
 
     def get(self, name: str) -> str | None:
         # Connected-account secrets (memory, then keyring) win over ENV.
+        value: str | None = None
         if name in self._memory and self._memory[name]:
-            return self._memory[name]
-        stored = self._keyring_value(name)
-        if stored:
-            return stored
-        return self.env_value(name)
+            value = self._memory[name]
+        else:
+            stored = self._keyring_value(name)
+            if stored:
+                value = stored
+            else:
+                value = self.env_value(name)
+        if value and name in _SECRET_KEYS:
+            register_secret_value(value)
+        return value
 
     def source(self, name: str) -> str:
         """Where the effective secret comes from: memory, keyring, env or ""."""
@@ -188,6 +220,8 @@ class SecretStore:
         if not value:
             self.delete(name)
             return
+        if name in _SECRET_KEYS:
+            register_secret_value(value)
         if self._keyring is None:
             # Keeping the value in memory is safer than writing it to disk.
             self._memory[name] = value

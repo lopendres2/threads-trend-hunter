@@ -59,8 +59,8 @@
 - Python `>=3.11` (в текущем окружении проверено на 3.11.2).
 - PySide6, SQLAlchemy 2.x, SQLite (WAL), APScheduler 3.x, OpenAI SDK,
   keyring, requests.
-- `pandas` объявлен в зависимостях, но в коде не импортируется. Не считай его
-  используемым без проверки.
+- `pandas` удалён из зависимостей в Stage 6.10 как неиспользуемый. Не добавляй
+  его обратно без необходимости.
 
 Запуск:
 
@@ -74,7 +74,7 @@ python3 -m threads_trend_hunter
 Тесты и проверки:
 
 ```bash
-python3 -m unittest discover -s tests -v          # 23 теста
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v   # 350+ тестов
 python3 -m compileall -q threads_trend_hunter tests run.py
 QT_QPA_PLATFORM=offscreen python3 -m unittest tests.test_ui_smoke -v
 ```
@@ -111,22 +111,23 @@ threads_trend_hunter/
     trends.py            # сбор, upsert, дедупликация, пересчёт, AI-enrichment
     scoring.py           # темы, форматы, relevance/virality/trend_score
     ai.py                # OpenAI JSON + локальные fallback-и
-    generation.py        # 3 варианта, статусы, редактирование
-    publishing.py        # очередь, ручное подтверждение, отправка, отмена
-    analytics.py         # dashboard, overview, темы, форматы, лучшее время
+    generation.py        # 3 варианта, статусы, библиотека идей, управление
+    publishing.py        # очередь, ручное подтверждение, отправка, uncertain
+    analytics.py         # dashboard, overview, темы, форматы, эффективность
     scheduler.py         # APScheduler: очередь, сбор, sync, токен, бэкап
     backup.py            # SQLite backup API, restore, prune
+    rate_limits.py       # окно rate-limit Threads API в app_settings
     settings.py          # типизированный доступ к app_settings
 
   ui/
-    main_window.py       # сайдбар и 6 страниц
+    main_window.py       # сайдбар и 7 страниц
     theme.py             # QSS
     widgets.py           # Worker, Badge, Card, календарь, графики
     dialogs.py           # расписание, редактирование, подтверждение, OAuth
-    pages/               # dashboard, trends, generator, publishing,
+    pages/               # dashboard, trends, generator, library, publishing,
                          # analytics, settings
-tests/                   # 23 unittest-теста, включая headless UI smoke
-docs/                    # проектная документация и скриншот
+tests/                   # 350+ unittest-тестов, включая headless UI smoke
+docs/                    # проектная документация, RELEASE.md и скриншот
 ```
 
 Слои: `ui → services → integrations/db`. Не добавляй обращения UI напрямую к
@@ -141,23 +142,26 @@ SQLAlchemy-моделям или HTTP-клиенту в обход сервис�
   проверенными**, пока нет реальных ключей и подтверждённого ответа API.
   В текущем окружении переменные `THREADS_ACCESS_TOKEN`, `OPENAI_API_KEY`,
   `LLM_API_KEY`, `THREADS_APP_ID`, `THREADS_APP_SECRET` не заданы.
-- Проект не является git-репозиторием. Не ссылайся на коммиты, CI или
-  историю изменений, которых нет.
+- Проект является git-репозиторием (ветка `main`, origin —
+  `https://github.com/lopendres2/threads-trend-hunter.git`). CI по-прежнему нет.
+  Не ссылайся на CI или коммиты, которых нет в истории.
 
 ## 7. Известные ограничения (кратко)
 
 Полный список — в `docs/KNOWN_ISSUES.md`. Самое важное:
 
 - публичные метрики Threads официально недоступны;
-- реальные API/OAuth/AI-пути не проверены end-to-end;
-- `Publication.source` фиксируется при планировании;
-- `disconnect()` может оставить неактивный реальный аккаунт как fallback;
-- `recover_stale()` не обновляет связанный `GeneratedPost`;
-- нет миграций, линтера, type-check, CI и git-истории;
-- `pandas` не используется, часть импортов и методов API не задействована.
+- реальные API/OAuth/AI-пути не проверены end-to-end (KI-003);
+- нет миграций, линтера, type-check и CI;
+- нет готовой standalone-сборки исполняемого приложения;
+- `Publication.source`, `disconnect()` и `recover_stale()` исправлены и покрыты
+  тестами (см. `KNOWN_ISSUES.md`); остаются ограничения multi-account и квот;
+- часть импортов и методов API не задействована (KI-016).
 
 ## 8. Текущий следующий шаг
 
-Следующий логичный этап — **проверка на реальных ключах и production-hardening**,
-а не добавление новых функций. Чек-лист и порядок — в `docs/ROADMAP.md`
-(этап 10). Начинать его можно только с явного разрешения владельца.
+Stage 6.10 (подготовка релиза) завершён. Следующий логичный этап —
+**проверка на реальных ключах и production-hardening**, а не добавление новых
+функций. Чек-лист и порядок — в `docs/ROADMAP.md` (этап 10), инструкции по
+установке и поставке — в `README.md` и `docs/RELEASE.md`. Начинать этап 10 можно
+только с явного разрешения владельца.
